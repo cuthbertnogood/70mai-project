@@ -357,6 +357,7 @@ def _merge_ledger(source: Path) -> dict[str, list[dict[str, Any]]]:
         ledger.setdefault(record_type, []).append(
             {
                 "camera": camera,
+                "name": name,
                 "status": status,
                 "clip_count": clip_count,
                 "start": window[0] if window else None,
@@ -750,9 +751,53 @@ def _clip_status_from_sd_trips(
     return uploaded, merged
 
 
+def _host_merge_names(video_dir: Path | None) -> set[str]:
+    """Names of merge outputs that really exist on the host (SSD)."""
+    names: set[str] = set()
+    if video_dir is None or not video_dir.is_dir():
+        return names
+    try:
+        for path in video_dir.rglob("*.mp4"):
+            if ".merge_stage" in path.parts:
+                continue
+            names.add(path.name)
+    except OSError:
+        pass
+    return names
+
+
+def _active_import_window(
+    live: dict[str, Any] | None, rows: list[Any]
+) -> tuple[str, list[tuple[datetime, datetime]]] | None:
+    """(record_type, trip windows) of the roll that is importing right now."""
+    if not live or str(live.get("phase") or "") != "import":
+        return None
+    record_type = str(live.get("record_type") or "")
+    chunk_index = int(live.get("chunk_index") or 0)
+    if not record_type or not chunk_index:
+        # Import status often has no chunk yet: take the roll the plan marks "import".
+        for row in rows:
+            if str(getattr(row, "status", "") or "") == "import":
+                record_type = str(getattr(row, "record_type", "") or record_type)
+                chunk_index = int(getattr(row, "chunk_index", 0) or 0)
+                break
+    if not record_type or not chunk_index:
+        return None
+    windows = [
+        (row.trip_start, row.trip_end)
+        for row in rows
+        if str(getattr(row, "record_type", "")) == record_type
+        and int(getattr(row, "chunk_index", 0) or 0) == chunk_index
+        and getattr(row, "trip_start", None) is not None
+        and getattr(row, "trip_end", None) is not None
+    ]
+    return (record_type, windows) if windows else None
+
+
 def _merge_status_for_clip(
     clip,
     entries: list[dict[str, Any]],
+    host_names: set[str] | None = None,
 ) -> str | None:
     for entry in entries:
         if entry.get("camera") != clip.camera:
@@ -762,7 +807,16 @@ def _merge_status_for_clip(
         if not start or not end or end <= start:
             continue
         if start <= clip.timestamp <= end:
-            return str(entry.get("status") or "pending")
+            status = str(entry.get("status") or "pending")
+            # Stale ledger: "merged" without the output on SSD is not merged.
+            if (
+                host_names is not None
+                and status in _DONE_MERGE
+                and entry.get("name")
+                and str(entry["name"]) not in host_names
+            ):
+                return "pending"
+            return status
     return None
 
 
@@ -1145,6 +1199,8 @@ def _resolve_status(
     planned: dict[str, list[tuple[datetime, datetime]]],
     composed: dict[str, list[tuple[datetime, datetime]]],
     ledger: dict[str, list[dict[str, Any]]],
+    host_names: set[str] | None = None,
+    reset_windows: list[tuple[datetime, datetime]] | None = None,
 ) -> str:
     name = clip.path.name
     key = (clip.record_type, clip.camera, name)
@@ -1152,13 +1208,19 @@ def _resolve_status(
 
     if name in bad_names:
         return "error"
-    merge_status = _merge_status_for_clip(clip, entries)
+    merge_status = _merge_status_for_clip(clip, entries, host_names)
     if merge_status == "failed":
         return "error"
     if key in uploaded:
         return "uploaded"
     if _in_window(clip.timestamp, composed.get(clip.record_type, [])):
         return "composed"
+    if reset_windows and _in_window(clip.timestamp, reset_windows):
+        # New import started for this roll: old merged state is reset; only a
+        # merge output that really exists on SSD keeps the clip "merged".
+        if merge_status in _DONE_MERGE or key in merged_sources:
+            return "merged"
+        return "planned"
     if key in merged_sources:
         return "merged"
     if merge_status in _DONE_MERGE:
@@ -1263,6 +1325,14 @@ def build_file_map_payload(
         uploaded_windows = _uploaded_windows(dash_rows)
         yt_done, yt_total = _youtube_chunk_progress(dash_rows)
         ledger = _merge_ledger(source)
+        host_names = _host_merge_names(video_dir)
+        try:
+            from autopilot_dashboard import resolve_live_status
+
+            live_now = resolve_live_status(temp_dir, rows=dash_rows) if temp_dir else None
+        except Exception:
+            live_now = None
+        active_import = _active_import_window(live_now, dash_rows)
 
         groups: list[dict[str, Any]] = []
         counts: dict[str, int] = {status: 0 for status in STATUS_ORDER}
@@ -1284,6 +1354,12 @@ def build_file_map_payload(
                         planned=planned,
                         composed=composed,
                         ledger=ledger,
+                        host_names=host_names,
+                        reset_windows=(
+                            active_import[1]
+                            if active_import and active_import[0] == record_type
+                            else None
+                        ),
                     )
                     counts[status] = counts.get(status, 0) + 1
                     total += 1

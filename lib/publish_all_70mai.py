@@ -519,6 +519,7 @@ def build_import_cmd(
     session_gap: float,
     state_on_sd: bool,
     temp_dir: Path,
+    min_free_gb: float = 20.0,
 ) -> list[str]:
     from runtime_config import import_settings
 
@@ -532,6 +533,8 @@ def build_import_cmd(
         record_type,
         "--output",
         str(video_dir),
+        "--min-free-gb",
+        str(min_free_gb),
         "--gap-seconds",
         str(imp.get("gap_seconds") or session_gap),
         "--chunk-minutes",
@@ -575,7 +578,17 @@ def run_import_with_retries(
     force_import: bool,
     repair_store,
     control: bool = False,
+    min_free_gb: float = 20.0,
 ) -> int:
+    from publish_70mai import free_disk_gb
+
+    free = free_disk_gb(video_dir)
+    if min_free_gb > 0 and free < min_free_gb:
+        log(
+            f"Import blocked by disk reserve: {free:.1f} GB free < "
+            f"{min_free_gb:g} GB required on {video_dir}"
+        )
+        return 1
     import_cmd = build_import_cmd(
         python,
         source,
@@ -585,6 +598,7 @@ def run_import_with_retries(
         session_gap=session_gap,
         state_on_sd=state_on_sd,
         temp_dir=temp_dir,
+        min_free_gb=min_free_gb,
     )
     log(
         "  Import: SD→SSD stage, then concat "
@@ -1495,6 +1509,7 @@ def main() -> int:
                                     force_import=force_import,
                                     repair_store=repair_store,
                                     control=args.control,
+                                    min_free_gb=args.min_free_gb,
                                 )
                                 if ec in (EXIT_USER_STOP, EXIT_SKIP_CHUNK):
                                     if ec == EXIT_USER_STOP:

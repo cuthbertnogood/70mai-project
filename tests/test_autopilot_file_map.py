@@ -103,6 +103,60 @@ class AutopilotFileMapTests(unittest.TestCase):
             self.assertEqual(front_names, [early.name, late.name])
             self.assertEqual(payload["groups"][0]["blocks"][0]["st"], "oncard")
 
+    def test_stale_ledger_merge_without_ssd_file_is_reset(self) -> None:
+        from datetime import datetime, timedelta
+
+        from autopilot_file_map import _resolve_status
+        from import_70mai import Clip
+
+        ts = datetime(2026, 8, 14, 10, 0, 30)
+        clip = Clip(
+            path=Path("NO20260814-100030-000001F.MP4"),
+            record_type="Normal",
+            camera="Front",
+            timestamp=ts,
+            sequence=1,
+            duration=60.0,
+        )
+        ledger = {
+            "Normal": [
+                {
+                    "camera": "Front",
+                    "name": "NO_20260814-100000_100100_F.mp4",
+                    "status": "merged",
+                    "start": datetime(2026, 8, 14, 10, 0, 0),
+                    "end": datetime(2026, 8, 14, 10, 1, 0),
+                }
+            ]
+        }
+        kwargs = dict(
+            bad_names=set(),
+            uploaded=set(),
+            merged_sources=set(),
+            planned={},
+            composed={},
+            ledger=ledger,
+        )
+        window = [(ts - timedelta(minutes=5), ts + timedelta(minutes=5))]
+        # merge output missing on SSD -> stale "merged" is dropped
+        self.assertEqual(
+            _resolve_status(clip, host_names=set(), reset_windows=window, **kwargs),
+            "planned",
+        )
+        self.assertEqual(
+            _resolve_status(clip, host_names=set(), **kwargs), "oncard"
+        )
+        # output really on SSD -> stays merged
+        self.assertEqual(
+            _resolve_status(
+                clip,
+                host_names={"NO_20260814-100000_100100_F.mp4"},
+                reset_windows=window,
+                **kwargs,
+            ),
+            "merged",
+        )
+
     def test_uploaded_beats_merged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

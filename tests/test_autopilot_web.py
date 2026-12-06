@@ -92,6 +92,36 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertEqual(by_id["upload"]["remaining"]["clips"], 2)
         self.assertEqual(by_id["upload"]["state"], "wait")
 
+    def test_pipeline_summary_switches_to_live_import_immediately(self) -> None:
+        summary = build_pipeline_summary(
+            filemap={"total": 4, "groups": [{"blocks": [
+                {"st": "merged", "s": "10 MB"},
+                {"st": "oncard", "s": "10 MB"},
+            ]}]},
+            usage={"merged": 10},
+            live={
+                "phase": "import",
+                "conveyors": {
+                    "copy": {
+                        "active": True,
+                        "file": "NO_20261206-100000_101000_F.mp4",
+                        "clip": "6/10",
+                        "detail": "SD→SSD NO20261206-100500-000006F.MP4",
+                    },
+                    "merge": {
+                        "active": True,
+                        "file": "NO_20261206-095000_100000_F.mp4",
+                        "detail": "concat from SSD",
+                    },
+                },
+            },
+        )
+        by_id = {node["id"]: node for node in summary["nodes"]}
+        self.assertEqual(by_id["copy"]["state"], "active")
+        self.assertEqual(by_id["merge"]["state"], "active")
+        self.assertIn("6/10", by_id["copy"]["detail"])
+        self.assertIn("concat from SSD", by_id["merge"]["detail"])
+
     def test_build_pipeline_current_compose_not_upload(self) -> None:
         rows = [
             {

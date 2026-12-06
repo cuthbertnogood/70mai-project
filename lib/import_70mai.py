@@ -64,6 +64,33 @@ LOG_TIME_FMT = "%Y-%m-%d %H:%M:%S"
 _merge_needs_user = False
 
 
+class DiskSpaceReserveError(OSError):
+    """Raised before a copy would consume the configured SSD reserve."""
+
+
+def ensure_disk_reserve(
+    path: Path,
+    *,
+    copy_bytes: int,
+    min_free_gb: float,
+    pending_merge_bytes: int = 0,
+) -> None:
+    if min_free_gb <= 0:
+        return
+    free_bytes = shutil.disk_usage(path).free
+    required_bytes = (
+        int(min_free_gb * 1024**3) + max(0, int(copy_bytes))
+        + max(0, int(pending_merge_bytes))
+    )
+    if free_bytes < required_bytes:
+        raise DiskSpaceReserveError(
+            f"disk reserve guard: {free_bytes / 1024**3:.1f} GB free; "
+            f"need {min_free_gb:g} GB reserve + "
+            f"{copy_bytes / 1024**3:.2f} GB copy + "
+            f"{pending_merge_bytes / 1024**3:.2f} GB merge headroom"
+        )
+
+
 def format_log_line(msg: str) -> str:
     """Prefix a log message with a wall-clock timestamp (empty lines unchanged)."""
     if not msg:
@@ -1837,6 +1864,8 @@ def stage_clips_locally(
     on_clip: Callable[[int, int, str], None] | None = None,
     ffprobe: str | None = None,
     force: bool = False,
+    min_free_gb: float = 20.0,
+    pending_merge_bytes: int = 0,
 ) -> list[Path]:
     """Copy chunk clips from SD to local stage_dir (sequential, one USB stream)."""
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -1881,6 +1910,15 @@ def stage_clips_locally(
             )
             staged.append(dest)
             continue
+        remaining_batch_bytes = sum(
+            max(0, item.path.stat().st_size) for item in chunk[i:]
+        )
+        ensure_disk_reserve(
+            stage_dir,
+            copy_bytes=remaining_batch_bytes,
+            min_free_gb=min_free_gb,
+            pending_merge_bytes=pending_merge_bytes,
+        )
         copied_ok = False
         last_err = ""
         for attempt in range(1, 4):
@@ -2391,6 +2429,7 @@ def merge_clips(
     merge_max_attempts: int | None = None,
     merge_retry_delay_sec: float | None = None,
     pre_staged: tuple[Path | None, list[Path]] | None = None,
+    min_free_gb: float = 20.0,
 ) -> str:
     expected_duration = sum(c.duration or 0.0 for c in chunk)
     last_clip_name = chunk[-1].path.name if chunk else None
@@ -2662,6 +2701,10 @@ def merge_clips(
                         stage_dir,
                         total_hint=len(chunk),
                         ffprobe=ffprobe,
+                        min_free_gb=min_free_gb,
+                        pending_merge_bytes=sum(
+                            c.path.stat().st_size for c in chunk
+                        ),
                     )
                 except OSError as exc:
                     return _fail(f"staging failed: {exc}")
@@ -2733,6 +2776,10 @@ def merge_clips(
                             index_offset=offset,
                             total_hint=len(chunk),
                             ffprobe=ffprobe,
+                            min_free_gb=min_free_gb,
+                            pending_merge_bytes=sum(
+                                c.path.stat().st_size for c in chunk
+                            ),
                         )
                     except OSError as exc:
                         return _fail(
@@ -2794,6 +2841,10 @@ def merge_clips(
                                 total_hint=len(chunk),
                                 ffprobe=ffprobe,
                                 force=True,
+                                min_free_gb=min_free_gb,
+                                pending_merge_bytes=sum(
+                                    c.path.stat().st_size for c in chunk
+                                ),
                             )
                         except OSError as exc:
                             return _fail(
@@ -2985,6 +3036,7 @@ def process_event_group(
     pipeline: PipelineProgress | None,
     import_store: object | None = None,
     assume_seconds: float | None = None,
+    min_free_gb: float = 20.0,
 ) -> tuple[int, int, int, int]:
     """Merge all Event clips into one file per camera (lossless concat)."""
     if not clips:
@@ -3056,6 +3108,7 @@ def process_event_group(
         merge_retry_delay_sec=float(
             live.get("merge_retry_delay_sec") or MERGE_RETRY_DELAY_SEC
         ),
+        min_free_gb=min_free_gb,
     )
 
     merged = 1 if status == "merged" else 0
@@ -3084,6 +3137,7 @@ def _run_copy_merge_pipeline(
     session_total: int,
     stage_ahead: int,
     merge_workers: int,
+    min_free_gb: float,
 ) -> list[str]:
     """Run [copy] SD→SSD and [merge] concat as overlapping conveyors."""
     from runtime_config import import_settings, log_config_if_changed
@@ -3095,6 +3149,7 @@ def _run_copy_merge_pipeline(
     statuses: list[str] = []
     staged_inflight = 0
     inflight_lock = threading.Lock()
+    disk_reserve_hit = threading.Event()
 
     def _merge_kwargs(live: dict) -> dict:
         return {
@@ -3110,6 +3165,8 @@ def _run_copy_merge_pipeline(
     def copy_worker() -> None:
         nonlocal staged_inflight
         for job_i, (session_idx, chunk, out_path) in enumerate(merge_jobs, start=1):
+            if disk_reserve_hit.is_set():
+                break
             log_config_if_changed(log)
             live = import_settings()
             expected = sum(c.duration or 0.0 for c in chunk)
@@ -3167,11 +3224,12 @@ def _run_copy_merge_pipeline(
                 staged_inflight += 1
                 inflight = staged_inflight
             stage_dir = out_path.parent / ".merge_stage" / out_path.stem
-            total_mb = 0.0
+            chunk_bytes = 0
             try:
-                total_mb = sum(c.path.stat().st_size for c in chunk) / 1_000_000
+                chunk_bytes = sum(c.path.stat().st_size for c in chunk)
             except OSError:
                 pass
+            total_mb = chunk_bytes / 1_000_000
             ahead_label = f"{inflight}/{ahead}"
             log(
                 f"  [copy] START {out_path.name}: {len(chunk)} clips "
@@ -3219,6 +3277,8 @@ def _run_copy_merge_pipeline(
                             total_hint=len(chunk),
                             on_clip=_on_clip,
                             ffprobe=ffprobe,
+                            min_free_gb=min_free_gb,
+                            pending_merge_bytes=chunk_bytes * (merge_workers + 1),
                         )
                     )
                 elapsed = time.monotonic() - t0
@@ -3240,6 +3300,8 @@ def _run_copy_merge_pipeline(
                 ready.put(("ready", session_idx, chunk, out_path, stage_dir, staged))
             except OSError as exc:
                 log(f"  [copy] FAIL  {out_path.name}: {exc}")
+                if isinstance(exc, DiskSpaceReserveError):
+                    disk_reserve_hit.set()
                 if merge_reporter is not None:
                     merge_reporter.update_copy(
                         active=False,
@@ -3376,6 +3438,7 @@ def process_group(
     assume_seconds: float | None = None,
     merge_workers: int = MERGE_WORKERS,
     chunk_clips: int | None = None,
+    min_free_gb: float = 20.0,
 ) -> tuple[int, int, int, int]:
     if not clips:
         return 0, 0, 0, 0
@@ -3512,6 +3575,7 @@ def process_group(
             session_total=len(sessions),
             stage_ahead=stage_ahead,
             merge_workers=workers,
+            min_free_gb=min_free_gb,
         )
 
     for status in statuses:
@@ -3542,6 +3606,7 @@ def export_event_clip(
     output_path: Path,
     dry_run: bool,
     progress: ProgressTracker | None = None,
+    min_free_gb: float = 20.0,
 ) -> str:
     if output_path.exists():
         size_mb = output_path.stat().st_size / 1_000_000
@@ -3559,6 +3624,11 @@ def export_event_clip(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
+        ensure_disk_reserve(
+            output_path.parent,
+            copy_bytes=clip.path.stat().st_size,
+            min_free_gb=min_free_gb,
+        )
         shutil.copy2(clip.path, output_path)
     except OSError as exc:
         log(f"  ERROR: {exc}")
@@ -3575,6 +3645,7 @@ def export_events(
     event_groups: list[tuple[str, str, list[Clip]]],
     output_dir: Path,
     dry_run: bool,
+    min_free_gb: float = 20.0,
 ) -> tuple[int, int, int, int]:
     all_events = [
         clip
@@ -3593,7 +3664,9 @@ def export_events(
 
     for clip in all_events:
         out_path = output_dir / "Event" / clip.camera / event_output_name(clip)
-        status = export_event_clip(clip, out_path, dry_run, progress)
+        status = export_event_clip(
+            clip, out_path, dry_run, progress, min_free_gb=min_free_gb
+        )
         if status == "exported":
             exported += 1
         elif status == "skipped":
@@ -3686,6 +3759,12 @@ def main() -> int:
         type=Path,
         default=Path(__file__).resolve().parent.parent / "video" / "Output",
         help="Output directory for merged videos",
+    )
+    parser.add_argument(
+        "--min-free-gb",
+        type=float,
+        default=20.0,
+        help="Keep at least this much free on the output disk during import (default: 20)",
     )
     parser.add_argument(
         "--chunk-minutes",
@@ -3864,7 +3943,10 @@ def main() -> int:
 
         run_start = time.monotonic()
         exported, skipped, failed, planned = export_events(
-            event_groups, args.output, args.dry_run
+            event_groups,
+            args.output,
+            args.dry_run,
+            min_free_gb=args.min_free_gb,
         )
         elapsed = time.monotonic() - run_start
         if args.dry_run:
@@ -4014,6 +4096,7 @@ def main() -> int:
                 pipeline,
                 import_store,
                 assume_seconds=assume_seconds,
+                min_free_gb=args.min_free_gb,
             )
         else:
             merged, skipped, failed, planned = process_group(
@@ -4032,6 +4115,7 @@ def main() -> int:
                 assume_seconds=assume_seconds,
                 merge_workers=max(1, args.merge_workers),
                 chunk_clips=chunk_clips,
+                min_free_gb=args.min_free_gb,
             )
         total_merged += merged
         total_skipped += skipped

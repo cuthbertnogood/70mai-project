@@ -103,15 +103,28 @@ class BuildImportCmdTests(unittest.TestCase):
                 side_effect=lambda _vd, cam, **kw: [clip] if cam else [],
             ):
                 with patch("clip_timeline.load_manifest", return_value=manifest):
+                    # Normal trips are measured by build_aligned_lanes (same as compose).
+                    aligned = ([], [], 3540.0, video_dir, video_dir, {})
                     with patch(
-                        "clip_timeline.filter_entries_to_window",
-                        return_value=[object()],
+                        "compose_2cam_70mai.build_aligned_lanes",
+                        return_value=aligned,
                     ):
                         with patch(
                             "clip_timeline.merges_timeline_ready",
                             return_value=(True, ""),
                         ):
                             self.assertTrue(chunk_merges_ready(video_dir, chunk))
+                    # Aligned coverage below 98% -> not ready.
+                    short = ([], [], 1000.0, video_dir, video_dir, {})
+                    with patch(
+                        "compose_2cam_70mai.build_aligned_lanes",
+                        return_value=short,
+                    ):
+                        with patch(
+                            "clip_timeline.merges_timeline_ready",
+                            return_value=(True, ""),
+                        ):
+                            self.assertFalse(chunk_merges_ready(video_dir, chunk))
 
 
 if __name__ == "__main__":

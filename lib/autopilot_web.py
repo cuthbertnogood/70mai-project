@@ -137,8 +137,34 @@ def build_pipeline_summary(
     *,
     filemap: dict[str, Any],
     usage: dict[str, int],
+    live: dict[str, Any] | None = None,
+    processes: list[dict[str, Any]] | None = None,
+    temp_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Whole-card pipeline: passed / remaining per stage (filemap clip statuses)."""
+    """Whole-card progress, overlaid with live import activity when present."""
+    live = live if isinstance(live, dict) else {}
+    processes = processes or []
+    conveyors = live.get("conveyors")
+    conveyors = conveyors if isinstance(conveyors, dict) else {}
+    import_active = any(
+        isinstance(conveyors.get(stage), dict) and conveyors[stage].get("active")
+        for stage in ("copy", "merge")
+    ) or any(
+        isinstance(proc, dict)
+        and str(proc.get("role") or "") in ("import", "prefetch")
+        for proc in processes
+    )
+
+    def _live_import_fields(stage: str) -> dict[str, str]:
+        if not import_active:
+            return {}
+        detail = _live_stage_detail(live, stage, temp_dir=temp_dir)
+        speed, eta = _stage_speed_eta(live, stage, temp_dir=temp_dir)
+        return {
+            key: value
+            for key, value in (("detail", detail), ("speed", speed), ("eta", eta))
+            if value
+        }
     by_status = _aggregate_filemap(filemap)
     counts = filemap.get("counts") if isinstance(filemap.get("counts"), dict) else {}
     total_clips = int(filemap.get("total") or 0)
@@ -176,7 +202,11 @@ def build_pipeline_summary(
             "copy",
             "Снять клипы с флешки на SSD",
             "SD → SSD staging",
-            state=_summary_node_state(merge_passed_c, merge_remain_c),
+            state=(
+                "active"
+                if import_active
+                else _summary_node_state(merge_passed_c, merge_remain_c)
+            ),
             passed=_vol_from_clips_bytes(merge_passed_c, merge_passed_b),
             remaining=_vol_from_clips_bytes(merge_remain_c, merge_remain_b),
             arrow_after="staging, потом удаляется",
@@ -186,7 +216,11 @@ def build_pipeline_summary(
             "merge",
             "Склейка ~10 мин Front/Back MP4",
             "клипы → merged",
-            state=_summary_node_state(merge_passed_c, merge_remain_c),
+            state=(
+                "active"
+                if import_active
+                else _summary_node_state(merge_passed_c, merge_remain_c)
+            ),
             passed=_vol_from_clips_bytes(merge_passed_c, merge_passed_b),
             remaining=_vol_from_clips_bytes(merge_remain_c, merge_remain_b),
             on_disk=_volume_block(bytes_total=merged_bytes),
@@ -213,6 +247,9 @@ def build_pipeline_summary(
             remaining=_vol_from_clips_bytes(upload_remain_c, upload_remain_b),
         ),
     ]
+    if import_active:
+        for node, stage in ((nodes[1], "copy"), (nodes[2], "merge")):
+            node.update(_live_import_fields(stage))
     return {"title": "Вся карта", "nodes": nodes, "counts": counts}
 
 
@@ -293,6 +330,12 @@ def _live_stage_detail(
             parts.append(chunk)
         if file_name:
             parts.append(file_name[:32])
+        clip = str(lane.get("clip") or "").strip()
+        detail = str(lane.get("detail") or "").strip()
+        if clip:
+            parts.append(clip)
+        if detail and detail not in parts:
+            parts.append(detail)
         bd = lane.get("bytes_done")
         bt = lane.get("bytes_total")
         if isinstance(bd, (int, float)) and isinstance(bt, (int, float)) and bt > 0:
@@ -565,11 +608,70 @@ def build_pipeline_payload(
     """Summary (whole card) + current (active roll) pipeline diagrams."""
     del sd_card  # kept for caller symmetry / future use
     return {
-        "summary": build_pipeline_summary(filemap=filemap, usage=usage),
+        "summary": build_pipeline_summary(
+            filemap=filemap,
+            usage=usage,
+            live=live,
+            processes=processes,
+            temp_dir=temp_dir,
+        ),
         "current": build_pipeline_current(
             rows=rows, live=live, processes=processes, temp_dir=temp_dir
         ),
     }
+
+
+_import_signature: tuple | None = None
+_import_refresh_lock = threading.Lock()
+
+
+def _import_signature_of(live: dict[str, Any] | None) -> tuple:
+    live = live if isinstance(live, dict) else {}
+    conveyors = live.get("conveyors")
+    conveyors = conveyors if isinstance(conveyors, dict) else {}
+    lanes = []
+    for stage in ("copy", "merge"):
+        lane = conveyors.get(stage)
+        lane = lane if isinstance(lane, dict) else {}
+        lanes.append((bool(lane.get("active")), str(lane.get("file") or "")))
+    return (
+        str(live.get("phase") or ""),
+        str(live.get("record_type") or ""),
+        int(live.get("chunk_index") or 0),
+        tuple(lanes),
+    )
+
+
+def _refresh_filemap_on_import_change(
+    live: dict[str, Any] | None,
+    source: Path | None,
+    types: list[str],
+    *,
+    video_dir: Path,
+    temp_dir: Path,
+) -> None:
+    """New import step -> rebuild the whole-card filemap now (stale-while-revalidate)."""
+    global _import_signature
+    sig = _import_signature_of(live)
+    with _import_refresh_lock:
+        if sig == _import_signature:
+            return
+        first = _import_signature is None
+        _import_signature = sig
+    if first and not any(sig[3][0:2]) and sig[0] != "import":
+        return
+    if source is None:
+        return
+
+    def _rebuild() -> None:
+        try:
+            from autopilot_file_map import build_file_map_payload as _build
+
+            _build(source, types, video_dir=video_dir, temp_dir=temp_dir, ttl_sec=0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_rebuild, daemon=True).start()
 
 
 def build_status_payload(
@@ -695,6 +797,9 @@ def build_status_payload(
         )
         if cached_map:
             filemap = cached_map
+        _refresh_filemap_on_import_change(
+            live, source or sd, types, video_dir=video_dir, temp_dir=temp_dir
+        )
     except Exception:
         pass
     pipeline = build_pipeline_payload(
