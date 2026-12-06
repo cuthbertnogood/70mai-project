@@ -828,6 +828,7 @@ def build_status_payload(
             processes=procs,
             rows=rows,
             types=types,
+            video_dir=video_dir,
         )
     except Exception:
         pass
@@ -1443,32 +1444,55 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         'summary',
       );
     }
+    function composeMapGroupsHtml(groups, defaultCam) {
+      if (!groups || !groups.length) return '';
+      return groups.map(g => {
+        const cam = g.camera || defaultCam || '';
+        const blocks = (g.blocks || []).map(b => {
+          const procLabel = b.proc || (b.active ? 'сейчас в работе' : '');
+          const proc = procLabel ? ` · ${procLabel}` : '';
+          const cls = `st-${esc(b.st)}${b.active ? ' processing' : ''}`;
+          const dataCam = g.kind === 'source' ? cam : 'compose';
+          return `<i class="${cls}" data-n="${esc(b.n)}" data-rt="${esc(g.record_type)}" data-cam="${esc(dataCam)}" title="${esc(b.n)} · ${esc(b.t)} · ${esc(b.s)} · ${esc(bmStatusLabels[b.st] || b.st)}${esc(proc)}"></i>`;
+        }).join('');
+        const noun = g.count === 1 ? 'файл' : 'файлов';
+        const kindLabel = g.kind === 'source' ? 'исходник' : (g.kind === 'output' ? 'итог' : '');
+        const headBits = [g.record_type, cam, kindLabel].filter(Boolean).join(' · ');
+        return `<div class="bm-group"><div class="bm-head">${esc(headBits)} — ${g.count} ${noun}</div><div class="bm-grid">${blocks}</div></div>`;
+      }).join('');
+    }
     function composeFilemapHtml(fm) {
       const map = fm || {};
-      const groups = (map.groups || []).map(g => ({ ...g, camera: '2cam MP4' }));
+      const sources = map.sources || {};
+      const outputs = map.outputs || {};
+      const srcGroups = sources.groups || [];
+      const outGroups = (outputs.groups || map.groups || []).map(g => ({
+        ...g,
+        kind: g.kind || 'output',
+        camera: g.camera === 'compose' ? '2cam MP4' : (g.camera || '2cam MP4'),
+      }));
       const counts = map.counts || {};
       const legendItems = bmStatusOrder.filter(k => counts[k]).map(k =>
         `<span class="st-${esc(k)}"><i class="bm-swatch"></i>${esc(bmStatusLabels[k] || k)} ${counts[k]}</span>`
       );
-      legendItems.push('<span class="st-processing"><i class="bm-swatch"></i>в работе</span>');
-      const head = `Карта файлов compose · ${esc(String(map.files || 0))} MP4` +
+      legendItems.push('<span class="st-processing"><i class="bm-swatch"></i>в работе / source</span>');
+      const srcN = sources.files || 0;
+      const outN = outputs.files != null ? outputs.files : (map.files || 0);
+      const head = `Карта compose · исходники ${esc(String(srcN))} · итог ${esc(String(outN))}` +
         (map.size && map.size !== '—' ? ` · ${esc(map.size)}` : '');
       let html = `<div class="compose-map"><div class="compose-map-head">${head}</div>`;
       html += `<div class="blockmap-legend">${legendItems.join('')}</div>`;
       html += `<div id="compose-panel-map">`;
-      if (groups.length) {
-        html += groups.map(g => {
-          const blocks = (g.blocks || []).map(b => {
-            const procLabel = b.proc || (b.active ? 'сейчас в работе' : '');
-            const proc = procLabel ? ` · ${procLabel}` : '';
-            const cls = `st-${esc(b.st)}${b.active ? ' processing' : ''}`;
-            return `<i class="${cls}" data-n="${esc(b.n)}" data-rt="${esc(g.record_type)}" data-cam="compose" title="${esc(b.n)} · ${esc(b.t)} · ${esc(b.s)} · ${esc(bmStatusLabels[b.st] || b.st)}${esc(proc)}"></i>`;
-          }).join('');
-          const noun = g.count === 1 ? 'файл' : 'файлов';
-          return `<div class="bm-group"><div class="bm-head">${esc(g.record_type)} · ${esc(g.camera)} — ${g.count} ${noun}</div><div class="bm-grid">${blocks}</div></div>`;
-        }).join('');
-      } else {
-        html += '<div class="bm-empty">нет compose / upload MP4</div>';
+      if (srcGroups.length) {
+        html += '<div class="compose-map-head">Исходники (merged Front/Back)</div>';
+        html += composeMapGroupsHtml(srcGroups.map(g => ({ ...g, kind: 'source' })), '');
+      }
+      if (outGroups.length) {
+        html += '<div class="compose-map-head">Итог (2cam trip MP4)</div>';
+        html += composeMapGroupsHtml(outGroups, '2cam MP4');
+      }
+      if (!srcGroups.length && !outGroups.length) {
+        html += '<div class="bm-empty">нет merged / compose MP4</div>';
       }
       html += '</div></div>';
       return html;

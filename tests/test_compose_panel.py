@@ -6,7 +6,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,11 +49,23 @@ class ComposePanelTests(unittest.TestCase):
 
     def test_build_compose_panel_active(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / ".publish_tmp"
+            base = Path(tmp)
+            root = base / ".publish_tmp"
             root.mkdir()
-            trip_dir = root / "Parking" / "chunk_01"
+            video = base / "video" / "Output"
+            front = video / "Normal" / "Front"
+            back = video / "Normal" / "Back"
+            front.mkdir(parents=True)
+            back.mkdir(parents=True)
+            trip_start = datetime(2026, 8, 14, 10, 0, 0)
+            trip_end = trip_start + timedelta(hours=2)
+            (front / "NO_20260814-100000_101000_F.mp4").write_bytes(b"f" * 2048)
+            (back / "NO_20260814-100000_101000_B.mp4").write_bytes(b"b" * 2048)
+            # Outside trip window — must not appear as compose source.
+            (front / "NO_20260814-130000_131000_F.mp4").write_bytes(b"z" * 512)
+            trip_dir = root / "Normal" / "chunk_01"
             trip_dir.mkdir(parents=True)
-            (trip_dir / "trip_02.mp4").write_bytes(b"x" * 4096)
+            (trip_dir / "trip_01.mp4").write_bytes(b"x" * 4096)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             (root / "publish_all.log").write_text(
                 f"{now} Encode: [████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░] "
@@ -68,9 +80,9 @@ class ComposePanelTests(unittest.TestCase):
             live = {
                 "ts": datetime.now().isoformat(timespec="seconds"),
                 "phase": "compose",
-                "record_type": "Parking",
+                "record_type": "Normal",
                 "chunk_index": 1,
-                "trip_index": 2,
+                "trip_index": 1,
                 "percent": 38.0,
                 "speed": 1.94,
                 "speed_unit": "x",
@@ -80,28 +92,31 @@ class ComposePanelTests(unittest.TestCase):
             }
             rows = [
                 {
-                    "record_type": "Parking",
+                    "record_type": "Normal",
                     "chunk_index": 1,
-                    "chunk_display_index": 3,
-                    "chunk_total": 5,
+                    "chunk_display_index": 1,
+                    "chunk_total": 2,
                     "status": "compose",
-                    "trip_index": 2,
+                    "trip_index": 1,
+                    "trip_start": trip_start,
+                    "trip_end": trip_end,
                 }
             ]
             procs = [
-                PipelineProc(42, 600, "ffmpeg", "ffmpeg encode trip_02.mp4"),
+                PipelineProc(42, 600, "ffmpeg", "ffmpeg encode trip_01.mp4"),
             ]
             panel = build_compose_panel(
                 temp_dir=root,
                 live=live,
                 processes=procs,
                 rows=rows,
-                types=["Parking"],
+                types=["Normal"],
+                video_dir=video,
             )
             self.assertTrue(panel["active"])
-            self.assertIn("р3/5", panel["title"])
-            self.assertIn("Parking", panel["title"])
-            self.assertIn("trip_02", panel["title"])
+            self.assertIn("р1/2", panel["title"])
+            self.assertIn("Normal", panel["title"])
+            self.assertIn("trip_01", panel["title"])
             self.assertAlmostEqual(panel["percent"], 38.0)
             self.assertEqual(panel["speed"], "1.94x")
             self.assertEqual(panel["eta"], "38m 46s")
@@ -113,12 +128,27 @@ class ComposePanelTests(unittest.TestCase):
             self.assertIn("Процесс", keys)
             self.assertEqual(panel["process"]["pid"], 42)
             fm = panel["filemap"]
-            self.assertEqual(fm["files"], 1)
-            self.assertEqual(len(fm["groups"]), 1)
-            block = fm["groups"][0]["blocks"][0]
-            self.assertEqual(block["n"], "trip_02.mp4")
-            self.assertTrue(block["active"])
-            self.assertEqual(block["proc"], "compose")
+            self.assertEqual(fm["outputs"]["files"], 1)
+            out_block = fm["outputs"]["groups"][0]["blocks"][0]
+            self.assertEqual(out_block["n"], "trip_01.mp4")
+            self.assertTrue(out_block["active"])
+            self.assertEqual(out_block["proc"], "compose")
+            self.assertEqual(fm["sources"]["files"], 2)
+            src_names = {
+                b["n"]
+                for g in fm["sources"]["groups"]
+                for b in g["blocks"]
+            }
+            self.assertEqual(
+                src_names,
+                {
+                    "NO_20260814-100000_101000_F.mp4",
+                    "NO_20260814-100000_101000_B.mp4",
+                },
+            )
+            self.assertTrue(
+                all(b.get("active") for g in fm["sources"]["groups"] for b in g["blocks"])
+            )
 
     def test_build_compose_panel_idle(self) -> None:
         panel = build_compose_panel(

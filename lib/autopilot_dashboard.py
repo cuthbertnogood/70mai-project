@@ -3604,43 +3604,188 @@ def _compose_output_size_txt(output_bytes: int | float | None) -> str:
     return f"{mb:.0f} MB"
 
 
+def _compose_source_windows(
+    live: dict | None,
+    rows: list | None,
+) -> tuple[str, list[tuple]]:
+    """(record_type, trip windows) for merges feeding the active/selected compose."""
+    st = live if isinstance(live, dict) else {}
+    record_type = str(st.get("record_type") or "")
+    chunk_index = int(st.get("chunk_index") or 0)
+    trip_index = int(st.get("trip_index") or 0)
+    windows: list[tuple] = []
+    for row in rows or []:
+        rt = str(_row_field_safe(row, "record_type") or "")
+        if record_type and rt != record_type:
+            continue
+        ci = int(_row_field_safe(row, "chunk_index") or 0)
+        if chunk_index and ci != chunk_index:
+            continue
+        ti = int(_row_field_safe(row, "trip_index") or 0)
+        if trip_index and ti and ti != trip_index:
+            continue
+        start = _row_field_safe(row, "trip_start")
+        end = _row_field_safe(row, "trip_end")
+        if start is not None and end is not None:
+            windows.append((start, end))
+            if not record_type:
+                record_type = rt
+    return record_type, windows
+
+
 def _compose_panel_filemap(
     *,
     temp_dir: Path | None,
+    video_dir: Path | None = None,
     live: dict | None,
     rows: list | None,
     types: list[str] | None,
 ) -> dict:
-    """trip_*.mp4 block map for the Compose panel (local disk, cheap)."""
-    empty = {"files": 0, "size": "—", "groups": [], "counts": {}}
-    if temp_dir is None:
-        return empty
+    """Compose panel map: source merges (Front/Back) + output trip_*.mp4."""
+    empty: dict = {
+        "files": 0,
+        "size": "—",
+        "groups": [],
+        "counts": {},
+        "sources": {"files": 0, "size": "—", "groups": [], "counts": {}},
+        "outputs": {"files": 0, "size": "—", "groups": [], "counts": {}},
+    }
     type_list = list(types) if types else ["Normal", "Event", "Parking"]
     try:
-        from autopilot_file_map import _host_compose_groups
+        from autopilot_file_map import (
+            _composed_windows,
+            _host_compose_groups,
+            _host_merged_groups,
+            _in_window,
+            _merge_window,
+            _uploaded_windows,
+        )
         from import_70mai import format_file_size
     except ImportError:
         return empty
-    try:
-        files, nbytes, groups = _host_compose_groups(
-            temp_dir,
-            type_list,
-            rows=rows or [],
-            live=live if isinstance(live, dict) else None,
-        )
-    except Exception:
-        return empty
-    counts: dict[str, int] = {}
-    for group in groups:
+
+    live_dict = live if isinstance(live, dict) else {}
+    row_list = rows or []
+
+    # --- outputs: trip_*.mp4 ---
+    out_files, out_bytes, out_groups = 0, 0, []
+    if temp_dir is not None:
+        try:
+            out_files, out_bytes, out_groups = _host_compose_groups(
+                temp_dir,
+                type_list,
+                rows=row_list,
+                live=live_dict,
+            )
+        except Exception:
+            out_files, out_bytes, out_groups = 0, 0, []
+    out_counts: dict[str, int] = {}
+    for group in out_groups:
         for block in group.get("blocks") or []:
             st = str(block.get("st") or "")
             if st:
-                counts[st] = counts.get(st, 0) + 1
+                out_counts[st] = out_counts.get(st, 0) + 1
+    outputs = {
+        "files": int(out_files),
+        "size": format_file_size(out_bytes) if out_bytes else "—",
+        "groups": out_groups,
+        "counts": out_counts,
+    }
+
+    # --- sources: merged Front/Back for the compose window ---
+    src_groups: list[dict] = []
+    src_files = 0
+    src_bytes = 0
+    src_counts: dict[str, int] = {}
+    if video_dir is not None:
+        try:
+            composed = _composed_windows(
+                temp_dir, video_dir, None, type_list, rows=row_list
+            )
+            uploaded = _uploaded_windows(row_list)
+            all_merged_files, all_merged = _host_merged_groups(
+                video_dir,
+                type_list,
+                composed=composed,
+                uploaded=uploaded,
+            )
+            focus_rt, windows = _compose_source_windows(live_dict, row_list)
+            # Prefer merges that feed the active roll; else show all on disk.
+            for group in all_merged:
+                rt = str(group.get("record_type") or "")
+                if focus_rt and rt != focus_rt:
+                    continue
+                blocks_out: list[dict] = []
+                for block in group.get("blocks") or []:
+                    name = str(block.get("n") or "")
+                    in_src = False
+                    if windows and name:
+                        window = _merge_window(rt, name)
+                        if window:
+                            mid = window[0] + (window[1] - window[0]) / 2
+                            in_src = _in_window(mid, windows)
+                    # When we have a focus window, keep only overlapping merges.
+                    if windows and not in_src:
+                        continue
+                    entry = dict(block)
+                    if in_src and str(live_dict.get("phase") or "") in (
+                        "compose",
+                        "stall",
+                        "",
+                    ):
+                        entry["active"] = True
+                        entry["proc"] = "source"
+                    elif in_src:
+                        entry["active"] = bool(entry.get("active"))
+                        entry["proc"] = entry.get("proc") or "source"
+                    # Approximate bytes from size label is hard; count files only.
+                    blocks_out.append(entry)
+                    src_files += 1
+                    st = str(entry.get("st") or "")
+                    if st:
+                        src_counts[st] = src_counts.get(st, 0) + 1
+                if blocks_out:
+                    src_groups.append(
+                        {
+                            "record_type": rt,
+                            "camera": group.get("camera"),
+                            "count": len(blocks_out),
+                            "blocks": blocks_out,
+                            "kind": "source",
+                        }
+                    )
+            del all_merged_files  # unused (filtered subset)
+        except Exception:
+            src_groups = []
+
+    # Try to sum source bytes from block size strings is fragile — leave "—"/count.
+    sources = {
+        "files": src_files,
+        "size": "—",
+        "groups": src_groups,
+        "counts": src_counts,
+    }
+
+    # Combined counts for legend (sources + outputs).
+    counts: dict[str, int] = {}
+    for bucket in (src_counts, out_counts):
+        for key, val in bucket.items():
+            counts[key] = counts.get(key, 0) + val
+
+    # Flat groups: sources first, then outputs (tagged).
+    combined: list[dict] = []
+    for g in src_groups:
+        combined.append({**g, "kind": "source"})
+    for g in out_groups:
+        combined.append({**g, "kind": "output", "camera": "2cam MP4"})
+
     return {
-        "files": int(files),
-        "size": format_file_size(nbytes) if nbytes else "—",
-        "groups": groups,
+        "files": int(out_files) + int(src_files),
+        "size": outputs["size"],
+        "groups": combined,
         "counts": counts,
+        "sources": sources,
+        "outputs": outputs,
     }
 
 
@@ -3651,6 +3796,7 @@ def build_compose_panel(
     processes: list | None = None,
     rows: list | None = None,
     types: list[str] | None = None,
+    video_dir: Path | None = None,
 ) -> dict:
     """Structured compose block for the web Dashboard («Compose» panel)."""
     st = live if isinstance(live, dict) else {}
@@ -3694,7 +3840,11 @@ def build_compose_panel(
             break
 
     filemap = _compose_panel_filemap(
-        temp_dir=temp_dir, live=st, rows=rows, types=types
+        temp_dir=temp_dir,
+        video_dir=video_dir,
+        live=st,
+        rows=rows,
+        types=types,
     )
     active = phase in ("compose", "stall") or compose_alive
     if not active:
