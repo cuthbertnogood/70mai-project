@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -13,8 +15,10 @@ from problem_log import (
     analyze_problem_log,
     append_problem,
     collect_problem_payload,
+    problem_analysis_path,
     problem_log_path,
     read_recent_problems,
+    start_problem_log_watcher,
     sync_problem_log,
 )
 
@@ -125,6 +129,28 @@ class ProblemLogTests(unittest.TestCase):
         self.assertIn("Disk free", joined)
         self.assertNotIn("Waiting for 70mai", joined)
         self.assertNotIn("upload ready", joined)
+
+    def test_background_watcher_writes_analysis(self) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        (self.temp / "publish_all.log").write_text(
+            f"{now} ERROR: background watcher compose failed\n",
+            encoding="utf-8",
+        )
+        stop = threading.Event()
+        thread = start_problem_log_watcher(
+            self.temp, stop, interval_sec=60.0
+        )
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not problem_analysis_path(self.temp).is_file():
+            time.sleep(0.05)
+        stop.set()
+        thread.join(timeout=2.0)
+        self.assertTrue(problem_log_path(self.temp).is_file())
+        self.assertTrue(problem_analysis_path(self.temp).is_file())
+        analysis = json.loads(
+            problem_analysis_path(self.temp).read_text(encoding="utf-8")
+        )
+        self.assertGreaterEqual(int(analysis.get("total") or 0), 1)
 
     def test_recent_sorted_by_event_time(self) -> None:
         # Append-order puts the old error last; UI/analysis must prefer event time.

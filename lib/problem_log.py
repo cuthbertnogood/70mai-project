@@ -12,7 +12,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,8 @@ PROBLEMS_ANALYSIS_FILENAME = "problems_analysis.json"
 _MAX_LOG_LINES = 2000
 _DEFAULT_UI_LIMIT = 12
 _BOTTLENECK_DEDUP_SEC = 120
+# Background scan while Autopilot (or dashboard-only) is up.
+DEFAULT_WATCH_INTERVAL_SEC = 15.0
 
 _FAIL_RE = re.compile(
     r"(?:ERROR:|✗ merge failed|Import failed|Import had merge failure|"
@@ -680,3 +684,55 @@ def collect_problem_payload(
         "entries": entries,
         "analysis": analysis,
     }
+
+
+def refresh_problem_log(
+    temp_dir: Path, *, source: Path | None = None
+) -> dict[str, Any]:
+    """One background tick: sync work logs → rewrite analysis JSON."""
+    added = 0
+    try:
+        added = sync_problem_log(temp_dir, source=source)
+    except Exception:
+        pass
+    try:
+        analysis = analyze_problem_log(temp_dir)
+    except Exception:
+        analysis = {"total": 0, "counts": {}, "added": added}
+    if isinstance(analysis, dict):
+        analysis = dict(analysis)
+        analysis["added"] = added
+    return analysis if isinstance(analysis, dict) else {"added": added}
+
+
+def start_problem_log_watcher(
+    temp_dir: Path,
+    stop_event: threading.Event,
+    *,
+    interval_sec: float = DEFAULT_WATCH_INTERVAL_SEC,
+    source_fn: Callable[[], Path | None] | None = None,
+) -> threading.Thread:
+    """Daemon thread: keep ``problems.jsonl`` / analysis fresh without UI polls."""
+
+    def _source() -> Path | None:
+        if source_fn is None:
+            return None
+        try:
+            return source_fn()
+        except Exception:
+            return None
+
+    def _loop() -> None:
+        # Immediate first pass so analysis exists before the first interval.
+        refresh_problem_log(temp_dir, source=_source())
+        while not stop_event.wait(timeout=max(2.0, float(interval_sec))):
+            refresh_problem_log(temp_dir, source=_source())
+        refresh_problem_log(temp_dir, source=_source())
+
+    thread = threading.Thread(
+        target=_loop,
+        name="problem-log-watcher",
+        daemon=True,
+    )
+    thread.start()
+    return thread

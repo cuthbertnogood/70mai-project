@@ -149,10 +149,26 @@ class AutopilotSupervisor:
         self.child: subprocess.Popen[str] | None = None
         self.diagnostic_child: subprocess.Popen[str] | None = None
         self._source: Path | None = None
+        self._problem_watcher: threading.Thread | None = None
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         if not dashboard_only:
             clear_control(self.temp_dir)
             clear_deferred_for_run(self.temp_dir)
+
+    def _start_problem_log_watcher(self) -> None:
+        """Background scan of work logs → problems.jsonl (independent of UI polls)."""
+        if self._problem_watcher is not None and self._problem_watcher.is_alive():
+            return
+        try:
+            from problem_log import start_problem_log_watcher
+
+            self._problem_watcher = start_problem_log_watcher(
+                self.temp_dir,
+                self.quit_event,
+                source_fn=lambda: self._source,
+            )
+        except Exception as exc:
+            print(f"WARN: problem-log watcher not started: {exc}", flush=True)
 
     def handle_control(self, action: str, data: dict) -> str:
         action = (action or "").strip().lower()
@@ -573,6 +589,7 @@ class AutopilotSupervisor:
             return 1
         url = server.url
         print(f"Autopilot Dashboard (только UI, pipeline не управляется): {url}")
+        self._start_problem_log_watcher()
         if self.open_browser:
             _open_browser(url)
         try:
@@ -699,6 +716,7 @@ class AutopilotSupervisor:
             return 1
         url = server.url
         print(f"Autopilot Dashboard: {url}")
+        self._start_problem_log_watcher()
         if self.open_browser:
             _open_browser(url)
         pipeline_exit: int | None = None
