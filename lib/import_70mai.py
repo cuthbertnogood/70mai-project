@@ -2252,12 +2252,16 @@ def _ffmpeg_concat_copy(
         for src in sources:
             list_file.write(f"file '{escape_concat_path(src)}'\n")
         list_path = Path(list_file.name)
+    # Write to *.partial then rename — kill/restart mid-concat must not leave
+    # a moov-less file at the final path (repair/scan used to crash on that).
+    partial = output_path.with_name(output_path.name + ".partial")
+    partial.unlink(missing_ok=True)
     try:
         # Do NOT pass -probesize/-analyzeduration here: 70mai MP4s keep
         # `moov` at the end of the file. A 1M probe misses it → "moov atom
         # not found" → concat keeps only the first clip (~30s instead of
         # ~300s per part).
-        return run_quiet_subprocess(
+        result = run_quiet_subprocess(
             [
                 ffmpeg,
                 "-hide_banner",
@@ -2272,11 +2276,19 @@ def _ffmpeg_concat_copy(
                 str(list_path),
                 "-c",
                 "copy",
-                str(output_path),
+                str(partial),
             ],
             heartbeat=heartbeat,
             on_heartbeat=on_heartbeat,
         )
+        if result.returncode == 0 and partial.is_file():
+            partial.replace(output_path)
+        else:
+            partial.unlink(missing_ok=True)
+        return result
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
     finally:
         list_path.unlink(missing_ok=True)
 
@@ -3149,6 +3161,18 @@ def merge_clips(
                 pipeline.merge_step()
         return "merged"
     finally:
+        if not output_validated:
+            # Interrupt mid-concat: drop incomplete final / leftover partial.
+            output_path.with_name(output_path.name + ".partial").unlink(
+                missing_ok=True
+            )
+            if output_path.exists() and not is_valid_merge_output(
+                output_path,
+                ffprobe,
+                expected_duration,
+                record_type=record_type,
+            ):
+                output_path.unlink(missing_ok=True)
         if not keep_stage:
             cleanup_stage_dir(stage_dir)
 

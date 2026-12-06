@@ -506,6 +506,20 @@ def parse_event_export_file(path: Path) -> MergedClip | None:
     return MergedClip(path=path, start=start, end=start, camera=camera)
 
 
+def discard_corrupt_merge(path: Path, reason: str) -> None:
+    """Delete an unreadable merge (+ timeline sidecar) so import can rebuild."""
+    size_mb = 0.0
+    try:
+        size_mb = path.stat().st_size / 1_000_000
+    except OSError:
+        pass
+    log(f"  [bad-merge] delete {path.name} ({size_mb:.0f} MB): {reason}")
+    path.unlink(missing_ok=True)
+    path.with_name(path.name + ".timeline.json").unlink(missing_ok=True)
+    path.with_name(path.name + ".partial").unlink(missing_ok=True)
+    path.with_name(path.name + ".accept_short").unlink(missing_ok=True)
+
+
 def scan_merged_clips(
     video_dir: Path,
     camera: str,
@@ -528,18 +542,25 @@ def scan_merged_clips(
     clips: list[MergedClip] = []
     for path in sorted(folder.glob(glob_pattern)):
         parsed = parse_fn(path)
-        if parsed:
-            duration = probe_duration(path) if probe else None
-            end = parsed.start + timedelta(seconds=duration) if duration else parsed.end
-            clips.append(
-                MergedClip(
-                    path=parsed.path,
-                    start=parsed.start,
-                    end=end,
-                    camera=parsed.camera,
-                    duration=duration,
-                )
+        if not parsed:
+            continue
+        duration = None
+        if probe:
+            duration = probe_duration_safe(path)
+            if duration is None:
+                # Interrupted concat leaves moov-less MP4; repair used to crash.
+                discard_corrupt_merge(path, "ffprobe unreadable (incomplete/corrupt)")
+                continue
+        end = parsed.start + timedelta(seconds=duration) if duration else parsed.end
+        clips.append(
+            MergedClip(
+                path=parsed.path,
+                start=parsed.start,
+                end=end,
+                camera=parsed.camera,
+                duration=duration,
             )
+        )
     return clips
 
 
@@ -593,6 +614,14 @@ def probe_duration(path: Path) -> float:
     from probe_cache import cached_probe_duration
 
     return cached_probe_duration(path, _probe_duration_uncached)
+
+
+def probe_duration_safe(path: Path) -> float | None:
+    """ffprobe duration or None when the file is truncated/corrupt."""
+    try:
+        return probe_duration(path)
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        return None
 
 
 @dataclass(frozen=True)
