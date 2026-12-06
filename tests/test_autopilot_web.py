@@ -98,6 +98,10 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertEqual(by_id["upload"]["passed"]["clips"], 2)
         self.assertEqual(by_id["upload"]["remaining"]["clips"], 2)
         self.assertEqual(by_id["upload"]["state"], "wait")
+        self.assertEqual(by_id["sd"]["files_in"], 10)
+        self.assertEqual(by_id["sd"]["files_out"], 10)
+        self.assertEqual(by_id["copy"]["files_in"], 10)
+        self.assertEqual(by_id["merge"]["files_in"], 10)
 
     def test_pipeline_summary_switches_to_live_import_immediately(self) -> None:
         summary = build_pipeline_summary(
@@ -167,6 +171,15 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertEqual(by_id["upload"]["passed"].get("clips", 0), 0)
         self.assertEqual(by_id["copy"]["state"], "done")
         self.assertEqual(by_id["merge"]["state"], "done")
+        # 80 Front clips · 3h → ceil(10800/600)=18 slots × 2 cam = 36 merges → 1 trip
+        self.assertEqual(by_id["sd"]["files_in"], 80)
+        self.assertEqual(by_id["sd"]["files_out"], 80)
+        self.assertEqual(by_id["merge"]["files_in"], 80)
+        self.assertEqual(by_id["merge"]["files_out"], 36)
+        self.assertEqual(by_id["compose"]["files_in"], 36)
+        self.assertEqual(by_id["compose"]["files_out"], 1)
+        self.assertEqual(by_id["upload"]["files_in"], 1)
+        self.assertEqual(by_id["upload"]["files_out"], 1)
 
     def test_build_pipeline_payload_dual(self) -> None:
         filemap = {

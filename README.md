@@ -208,7 +208,9 @@ cd /Users/cuthbert/work/cursor/70mai_project
 | **compose** | 2‑cam vertical MP4 (~2h) из merged + black/silence sync | `publish_70mai` / ffmpeg encode |
 | **upload** | Resumable PUT на YouTube | После compose, до `upload OK` в state |
 
-**Маркеры:** `► активно` · `✓ готово` · `· ждёт`
+**Маркеры:** `► активно` · `✓ готово` · `· ждёт`. На каждой карточке конвейера (**«Сейчас»** и **«Вся карта»**) — строка **файлы: вход N → выход M** (клипы → ~10‑мин merge Front+Back → trip MP4 → YouTube).
+
+Для «Сейчас» число merge берётся из карты compose (если уже есть), иначе оценка `ceil(длительность/10 мин)×2` камеры; Event/Parking — 2 merge (Front+Back).
 
 **Шапка:** `YouTube 0/6 (0/18 поездок)` — 6 роликов на выгрузку, 18 строк-поездок в плане; `todo:6р` — роликов осталось. В таблице `р1/6` = ролик 1 из 6 (не «клип 1 из 18»).
 

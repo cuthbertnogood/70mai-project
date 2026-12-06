@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sys
 import threading
@@ -101,6 +102,25 @@ def _summary_node_state(passed_clips: int, remaining_clips: int) -> str:
     return "wait"
 
 
+def _estimate_merge_files(
+    *,
+    record_type: str,
+    duration_sec: float,
+    clip_count: int,
+) -> int:
+    """Front+Back merge MP4 count for a roll (≈10 min / camera for Normal)."""
+    rt = (record_type or "").strip()
+    if rt in ("Event", "Parking"):
+        return 2 if clip_count > 0 or duration_sec > 0 else 0
+    if duration_sec > 0:
+        slots = max(1, int(math.ceil(duration_sec / 600.0)))
+    elif clip_count > 0:
+        slots = max(1, int(math.ceil(clip_count / 10.0)))
+    else:
+        return 0
+    return slots * 2
+
+
 def _pipeline_node(
     node_id: str,
     label: str,
@@ -113,6 +133,8 @@ def _pipeline_node(
     on_disk: dict[str, Any] | None = None,
     arrow_after: str = "",
     detail: str = "",
+    files_in: int | None = None,
+    files_out: int | None = None,
 ) -> dict[str, Any]:
     node: dict[str, Any] = {
         "id": node_id,
@@ -130,6 +152,10 @@ def _pipeline_node(
         node["arrow_after"] = arrow_after
     if detail:
         node["detail"] = detail
+    if files_in is not None and files_in > 0:
+        node["files_in"] = int(files_in)
+    if files_out is not None and files_out > 0:
+        node["files_out"] = int(files_out)
     return node
 
 
@@ -185,6 +211,11 @@ def build_pipeline_summary(
 
     merged_bytes = int(usage.get("merged") or 0)
     composed_bytes = int(usage.get("composed") or 0)
+    host = filemap.get("host") if isinstance(filemap.get("host"), dict) else {}
+    merge_files = int((host.get("merged") or {}).get("files") or 0)
+    youtube_total = int((host.get("youtube") or {}).get("total") or 0)
+    compose_files = int((host.get("compose") or {}).get("files") or 0)
+    roll_files = max(youtube_total, compose_files)
 
     nodes = [
         _pipeline_node(
@@ -196,6 +227,8 @@ def build_pipeline_summary(
             passed=sd_passed,
             on_disk=_volume_block(bytes_total=total_bytes),
             arrow_after="не трогаем оригинал",
+            files_in=total_clips,
+            files_out=total_clips,
         ),
         _pipeline_node(
             "copy",
@@ -210,6 +243,8 @@ def build_pipeline_summary(
             passed=_vol_from_clips_bytes(merge_passed_c, merge_passed_b),
             remaining=_vol_from_clips_bytes(merge_remain_c, merge_remain_b),
             arrow_after="staging, потом удаляется",
+            files_in=total_clips,
+            files_out=total_clips,
         ),
         _pipeline_node(
             "merge",
@@ -225,6 +260,8 @@ def build_pipeline_summary(
             remaining=_vol_from_clips_bytes(merge_remain_c, merge_remain_b),
             on_disk=_volume_block(bytes_total=merged_bytes),
             arrow_after="синхрон Front+Back",
+            files_in=total_clips,
+            files_out=merge_files,
         ),
         _pipeline_node(
             "compose",
@@ -236,6 +273,8 @@ def build_pipeline_summary(
             remaining=_vol_from_clips_bytes(compose_remain_c, compose_remain_b),
             on_disk=_volume_block(bytes_total=composed_bytes),
             arrow_after="resumable PUT",
+            files_in=merge_files,
+            files_out=roll_files,
         ),
         _pipeline_node(
             "upload",
@@ -245,6 +284,8 @@ def build_pipeline_summary(
             state=_summary_node_state(upload_passed_c, upload_remain_c),
             passed=_vol_from_clips_bytes(upload_passed_c, upload_passed_b),
             remaining=_vol_from_clips_bytes(upload_remain_c, upload_remain_b),
+            files_in=roll_files,
+            files_out=roll_files,
         ),
     ]
     if import_active:
@@ -479,6 +520,7 @@ def build_pipeline_current(
     live: dict[str, Any] | None,
     processes: list[dict[str, Any]],
     temp_dir: Path | None = None,
+    merge_files: int | None = None,
 ) -> dict[str, Any]:
     """Active roll only — no cumulative ✓ from other chunks."""
     chunk_rows, ctx = _current_chunk_context(rows, live)
@@ -510,6 +552,14 @@ def build_pipeline_current(
     record_type = str(ctx.get("record_type") or "")
     roll = f"р{disp}/{total}" if disp and total else f"chunk {ctx['chunk_index']}"
     title = f"{roll} {record_type}"
+    clip_count = sum(int(_row_field(r, "clip_count") or 0) for r in chunk_rows)
+    duration_sec = sum(float(_row_field(r, "duration_sec") or 0.0) for r in chunk_rows)
+    trip_out = max(1, len(chunk_rows)) if clip_count or duration_sec else 0
+    merge_out = int(merge_files) if merge_files and merge_files > 0 else _estimate_merge_files(
+        record_type=record_type,
+        duration_sec=duration_sec,
+        clip_count=clip_count,
+    )
 
     live_dict = live if isinstance(live, dict) else {}
 
@@ -534,6 +584,8 @@ def build_pipeline_current(
             state="done",
             passed=chunk_vol,
             arrow_after="не трогаем оригинал",
+            files_in=clip_count,
+            files_out=clip_count,
         ),
         _pipeline_node(
             "copy",
@@ -544,6 +596,8 @@ def build_pipeline_current(
             passed=chunk_vol if "copy" in done else _volume_block(),
             detail=copy_f["detail"],
             arrow_after="staging, потом удаляется",
+            files_in=clip_count,
+            files_out=clip_count,
         ),
         _pipeline_node(
             "merge",
@@ -554,6 +608,8 @@ def build_pipeline_current(
             passed=chunk_vol if "merge" in done else _volume_block(),
             detail=merge_f["detail"],
             arrow_after="синхрон Front+Back",
+            files_in=clip_count,
+            files_out=merge_out,
         ),
         _pipeline_node(
             "compose",
@@ -564,6 +620,8 @@ def build_pipeline_current(
             passed=chunk_vol if "compose" in done else _volume_block(),
             detail=compose_f["detail"],
             arrow_after="resumable PUT",
+            files_in=merge_out,
+            files_out=trip_out,
         ),
         _pipeline_node(
             "upload",
@@ -573,6 +631,8 @@ def build_pipeline_current(
             state=_current_node_state("upload", phase, active, done),
             passed=chunk_vol if "upload" in done else _volume_block(),
             detail=upload_f["detail"],
+            files_in=trip_out,
+            files_out=trip_out,
         ),
     ]
     # Attach speed/ETA onto active nodes for prominent UI.
@@ -604,6 +664,7 @@ def build_pipeline_payload(
     live: dict[str, Any] | None,
     processes: list[dict[str, Any]],
     temp_dir: Path,
+    merge_files: int | None = None,
 ) -> dict[str, Any]:
     """Summary (whole card) + current (active roll) pipeline diagrams."""
     del sd_card  # kept for caller symmetry / future use
@@ -616,7 +677,11 @@ def build_pipeline_payload(
             temp_dir=temp_dir,
         ),
         "current": build_pipeline_current(
-            rows=rows, live=live, processes=processes, temp_dir=temp_dir
+            rows=rows,
+            live=live,
+            processes=processes,
+            temp_dir=temp_dir,
+            merge_files=merge_files,
         ),
     }
 
@@ -860,6 +925,14 @@ def build_status_payload(
         )
     except Exception:
         pass
+    compose_src_files = 0
+    try:
+        fm = compose_panel.get("filemap") if isinstance(compose_panel, dict) else None
+        sources = fm.get("sources") if isinstance(fm, dict) else None
+        if isinstance(sources, dict):
+            compose_src_files = int(sources.get("files") or 0)
+    except (TypeError, ValueError):
+        compose_src_files = 0
     pipeline = build_pipeline_payload(
         filemap=filemap,
         sd_card=sd_card,
@@ -868,6 +941,7 @@ def build_status_payload(
         live=live,
         processes=proc_payload,
         temp_dir=temp_dir,
+        merge_files=compose_src_files or None,
     )
 
     processing: dict[str, Any] = {"clips": [], "host": []}
@@ -1163,6 +1237,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .pl-flow { font-size: .7rem; color: #5dade2; margin-bottom: .3rem; }
     .pl-vol { font-size: .72rem; line-height: 1.4; }
     .pl-vol span { color: #8b9bb4; }
+    .pl-io { color: #c5d0e0; font-weight: 550; }
     .pl-detail { font-size: .68rem; color: #f5b041; margin-top: .25rem; }
     .pl-rate { font-size: .78rem; font-weight: 650; color: #f8c471; margin-top: .2rem; }
     .pl-arrow { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 0 .15rem; color: #566573; font-size: 1.1rem; min-width: 2.5rem; }
@@ -1399,6 +1474,15 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       if (!parts.length) return '';
       return `<div class="pl-vol"><span>${esc(label)}:</span> ${esc(parts.join(' · '))}</div>`;
     }
+    function plFilesIO(node) {
+      const inn = Number(node.files_in) || 0;
+      const out = Number(node.files_out) || 0;
+      if (!inn && !out) return '';
+      const bits = [];
+      if (inn) bits.push('вход ' + inn);
+      if (out) bits.push('выход ' + out);
+      return `<div class="pl-vol pl-io"><span>файлы:</span> ${esc(bits.join(' → '))}</div>`;
+    }
     function renderPipelineBlock(el, panel, block, mode) {
       if (!el) return;
       if (!block || !block.nodes || !block.nodes.length) {
@@ -1417,6 +1501,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       if (titleEl && block.title) titleEl.textContent = 'Сейчас — ' + block.title;
       el.innerHTML = block.nodes.map((node, idx) => {
         const st = node.state || 'wait';
+        const filesIO = plFilesIO(node);
         const passed = plVolLine('прошло', node.passed);
         const remaining = mode === 'summary' && node.remaining
           ? plVolLine('осталось', node.remaining) : '';
@@ -1431,7 +1516,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           <div class="pl-title">${esc(node.label)}</div>
           <div class="pl-purpose">${esc(node.purpose || '')}</div>
           <div class="pl-flow">${esc(node.flow || '')}</div>
-          ${passed}${remaining}${onDisk}${rate}${detail}
+          ${filesIO}${passed}${remaining}${onDisk}${rate}${detail}
         </div>`;
         if (idx >= block.nodes.length - 1) return card;
         const arrow = node.arrow_after
