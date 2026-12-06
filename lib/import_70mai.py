@@ -118,8 +118,8 @@ def wait_for_disk_reserve(
     copy_bytes: int,
     min_free_gb: float,
     pending_merge_bytes: int = 0,
-    max_attempts: int = DISK_RESERVE_WAIT_ATTEMPTS,
-    retry_sec: float = DISK_RESERVE_WAIT_SEC,
+    max_attempts: int | None = None,
+    retry_sec: float | None = None,
     on_wait: Callable[[int, float, float], None] | None = None,
 ) -> None:
     """Like ensure_disk_reserve, but wait for merge/prune to free space first.
@@ -129,8 +129,14 @@ def wait_for_disk_reserve(
     """
     if min_free_gb <= 0:
         return
-    attempts = max(1, int(max_attempts))
-    delay = max(0.0, float(retry_sec))
+    attempts = max(
+        1,
+        int(DISK_RESERVE_WAIT_ATTEMPTS if max_attempts is None else max_attempts),
+    )
+    delay = max(
+        0.0,
+        float(DISK_RESERVE_WAIT_SEC if retry_sec is None else retry_sec),
+    )
     required_bytes = _disk_reserve_required_bytes(
         copy_bytes=copy_bytes,
         min_free_gb=min_free_gb,

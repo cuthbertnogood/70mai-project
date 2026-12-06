@@ -131,14 +131,15 @@ class StageBatchPlanTests(unittest.TestCase):
                 ) as copyfile,
                 patch("import_70mai.DISK_RESERVE_WAIT_ATTEMPTS", 3),
                 patch("import_70mai.DISK_RESERVE_WAIT_SEC", 0.0),
-                patch("import_70mai.time.sleep") as sleep,
+                patch("import_70mai.time.sleep"),
             ):
                 staged = stage_clips_locally(
                     [clip], root / "stage", min_free_gb=2.0
                 )
             self.assertEqual(len(staged), 1)
             copyfile.assert_called()
-            sleep.assert_called()
+            self.assertEqual(len(frees), 0)
+
 
     def test_stage_retries_after_enospc_when_space_returns(self) -> None:
         with TemporaryDirectory() as tmp:
