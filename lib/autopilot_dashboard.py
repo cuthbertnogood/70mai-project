@@ -399,6 +399,9 @@ def resolve_live_status(
     """Prefer compose/upload status; reconcile with live OS processes when wrong."""
     st = read_status(temp_dir)
     phase = str((st or {}).get("phase") or "")
+    if phase in ("upload", "oauth") and auto_fix:
+        st = clear_stale_upload_status(temp_dir, st)
+        phase = str((st or {}).get("phase") or "")
     if phase in ("compose", "upload", "stall", "oauth") and auto_fix:
         st = reconcile_status_with_processes(temp_dir, st, rows=rows)
         phase = str((st or {}).get("phase") or "")
@@ -411,6 +414,14 @@ def resolve_live_status(
     if auto_fix:
         st = apply_idle_done_status(temp_dir, st, rows=rows)
         phase = str((st or {}).get("phase") or "")
+    # Finished/ghost status must not block live import progress on the dashboard.
+    if auto_fix and phase in ("done", "fail", ""):
+        try:
+            if _backfill_status_from_import_log(temp_dir):
+                st = read_status(temp_dir) or st
+                phase = str((st or {}).get("phase") or "")
+        except Exception:
+            pass
     if phase in ("compose", "upload", "stall", "oauth"):
         return st
     if phase == "done":
@@ -460,6 +471,166 @@ def _pipeline_busy(procs: list) -> bool:
         or (p.role == "ffmpeg" and "encode" in (p.tip or ""))
         for p in procs
     )
+
+
+def upload_put_still_active(
+    temp_dir: Path | None,
+    st: dict | None,
+    *,
+    processes: list | None = None,
+    log_fresh_sec: float = 180.0,
+) -> bool:
+    """True when YouTube PUT or post-PUT verify is actually running.
+
+    Ghost ``phase=upload@100%`` left in status.json after a finished part must
+    not keep the Upload panel active while import/compose of the next ролик runs.
+    """
+    if not st:
+        return False
+    phase = str(st.get("phase") or "")
+    if phase not in ("upload", "oauth"):
+        return False
+
+    procs = processes
+    if procs is None and temp_dir is not None:
+        procs = list_pipeline_processes(temp_dir=temp_dir)
+    procs = procs or []
+
+    if temp_dir is not None:
+        try:
+            from publish_all_70mai import read_upload_queue_snapshot
+
+            snap = read_upload_queue_snapshot(temp_dir)
+            if isinstance(snap, dict) and snap.get("uploading"):
+                return True
+        except Exception:
+            pass
+
+    upload_only = False
+    publish_alive = False
+    for proc in procs:
+        role = (
+            str(getattr(proc, "role", None) or "")
+            if not isinstance(proc, dict)
+            else str(proc.get("role") or "")
+        )
+        cmd = (
+            str(getattr(proc, "command", None) or "")
+            if not isinstance(proc, dict)
+            else str(proc.get("command") or "")
+        )
+        if role != "publish":
+            continue
+        publish_alive = True
+        if "--upload-only" in cmd:
+            upload_only = True
+    if upload_only or phase == "oauth":
+        return True
+
+    log_detail = parse_upload_log_detail(temp_dir) if temp_dir is not None else None
+    if log_detail and isinstance(log_detail.get("log_ts"), datetime):
+        age = (datetime.now() - log_detail["log_ts"]).total_seconds()
+        if 0 <= age <= log_fresh_sec:
+            pct = log_detail.get("percent")
+            if isinstance(pct, (int, float)) and float(pct) < 99.5:
+                return True
+            if publish_alive:
+                return True
+
+    if _status_is_stale(st):
+        return False
+
+    reason = str(st.get("reason") or st.get("detail") or "").lower()
+    if st.get("youtube_url") and (
+        "processing" in reason or "ждём" in reason or "youtube" in reason
+    ):
+        return True
+
+    pct = st.get("percent")
+    age = _status_age_seconds(st)
+    if isinstance(pct, (int, float)) and float(pct) < 99.5:
+        if publish_alive:
+            return True
+        if age is not None and age < 60:
+            return True
+    # Fresh 100% with publish still alive → post-PUT verify / playlist wait.
+    if (
+        publish_alive
+        and isinstance(pct, (int, float))
+        and float(pct) >= 99.5
+        and age is not None
+        and age < 120
+    ):
+        return True
+    return False
+
+
+def clear_stale_upload_status(
+    temp_dir: Path,
+    st: dict | None,
+) -> dict | None:
+    """Overwrite ghost upload status after PUT finished; prefer live import.
+
+    Persists the correction to autopilot_status.json so the next poll / panel
+    does not keep showing the previous ролик at 100%.
+    """
+    if not st:
+        return st
+    phase = str(st.get("phase") or "")
+    if phase not in ("upload", "oauth"):
+        return st
+    if upload_put_still_active(temp_dir, st):
+        return st
+
+    # Prefer live import progress (next chunk) over a finished upload bar.
+    try:
+        if _backfill_status_from_import_log(temp_dir):
+            return read_status(temp_dir) or st
+    except Exception:
+        pass
+
+    inferred = infer_live_job_from_processes()
+    if inferred and str(inferred.get("phase") or "") in ("compose", "stall"):
+        out = dict(st)
+        out.update(inferred)
+        out["ts"] = datetime.now().isoformat(timespec="seconds")
+        out["reason"] = ""
+        _maybe_write_reconciled_status(temp_dir, out)
+        return read_status(temp_dir) or out
+
+    # Mark this part done so Upload panel goes idle until the next PUT.
+    record_type = str(st.get("record_type") or "Normal")
+    chunk_index = int(st.get("chunk_index") or 0) or 1
+    trip_index = int(st.get("trip_index") or 0) or 1
+    yt = st.get("youtube_url")
+    detail = str(st.get("detail") or "").strip()
+    if yt and "youtu" not in detail.lower():
+        detail = str(yt)
+    elif not detail or "MB/" in detail or "GB/" in detail:
+        detail = "upload завершён"
+    try:
+        write_status(
+            temp_dir,
+            record_type=record_type,
+            chunk_index=chunk_index,
+            trip_index=trip_index,
+            phase="done",
+            detail=detail[:120],
+            youtube_url=yt if isinstance(yt, str) else None,
+            percent=100.0,
+        )
+    except (OSError, TypeError, ValueError):
+        out = dict(st)
+        out.update(
+            {
+                "phase": "done",
+                "detail": detail[:120],
+                "percent": 100.0,
+                "ts": datetime.now().isoformat(timespec="seconds"),
+            }
+        )
+        return out
+    return read_status(temp_dir) or st
 
 
 def apply_idle_done_status(
@@ -4904,7 +5075,25 @@ def build_upload_panel(
 
     upload_alive = False
     if phase in ("upload", "oauth"):
-        upload_alive = True
+        # Ghost upload@100% in status.json must not stay active after PUT ended.
+        upload_alive = upload_put_still_active(
+            temp_dir, st, processes=procs
+        ) or (
+            # Tests / minimal fixtures: fresh mid-upload without temp_dir helpers.
+            temp_dir is None and phase in ("upload", "oauth")
+        )
+        if (
+            upload_alive
+            and temp_dir is not None
+            and phase == "upload"
+            and not upload_only_proc
+            and not (
+                isinstance(queue_snap, dict) and queue_snap.get("uploading")
+            )
+            and not log_fresh
+            and _status_is_stale(st)
+        ):
+            upload_alive = False
     elif upload_only_proc and not ffmpeg_encode:
         # Prefetch import owns status.json (phase=import) while upload runs.
         upload_alive = True
@@ -5901,13 +6090,15 @@ def _backfill_status_from_import_log(temp_dir: Path) -> bool:
     """If import is live but status.json is stale/missing --status-dir, write from log.
 
     Keeps autopilot_status.json fresh for this run without restarting import.
+    Uses read_status (not resolve_live_status) to avoid recursion when called
+    from clear_stale_upload_status / resolve_live_status.
     """
     procs = list_pipeline_processes()
     if not any(p.role == "import" for p in procs):
         return False
     if resolve_prefetch_import(temp_dir, procs):
         return False
-    st = resolve_live_status(temp_dir)
+    st = read_status(temp_dir)
     if st and str(st.get("phase") or "") == "import" and not _status_is_stale(st):
         return False
     snap = _import_progress_from_log(temp_dir, video_dir=temp_dir.parent)
@@ -5921,6 +6112,13 @@ def _backfill_status_from_import_log(temp_dir: Path) -> bool:
     m = re.search(r"(\d+)/(\d+)", copy_txt)
     if m and int(m.group(2)) > 0:
         percent = 100.0 * int(m.group(1)) / int(m.group(2))
+    # Prefer type from log filename (NO_/EV_/PA_); fall back to prior status.
+    record_type = "Normal"
+    log_st = read_import_progress_from_log(temp_dir)
+    if log_st and log_st.get("record_type"):
+        record_type = str(log_st["record_type"])
+    elif st and st.get("record_type"):
+        record_type = str(st["record_type"])
     conveyors = {
         "copy": {
             "active": bool(copy_txt),
@@ -5941,7 +6139,7 @@ def _backfill_status_from_import_log(temp_dir: Path) -> bool:
     try:
         write_import_status(
             temp_dir,
-            record_type="Parking",
+            record_type=record_type,
             percent=percent,
             detail=detail[:80],
             conveyors=conveyors,
