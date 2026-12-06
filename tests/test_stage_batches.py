@@ -12,6 +12,7 @@ from unittest.mock import patch
 from import_70mai import (
     Clip,
     DiskSpaceReserveError,
+    _is_enospc,
     plan_stage_batches,
     stage_clips_locally,
 )
@@ -75,6 +76,41 @@ class StageBatchPlanTests(unittest.TestCase):
                         [clip], root / "stage", min_free_gb=2.0
                     )
             copyfile.assert_not_called()
+
+    def test_stage_aborts_on_enospc_during_copy(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "NO20261206-100000-000001F.MP4"
+            source.write_bytes(b"video")
+            clip = Clip(
+                path=source,
+                record_type="Normal",
+                camera="Front",
+                timestamp=datetime(2026, 12, 6, 10),
+                sequence=1,
+                duration=60.0,
+            )
+            with (
+                patch("import_70mai.clip_unreadable_reason", return_value=None),
+                patch("import_70mai._staged_matches_source", return_value=False),
+                patch(
+                    "import_70mai.shutil.disk_usage",
+                    return_value=SimpleNamespace(free=100 * 1024**3),
+                ),
+                patch(
+                    "import_70mai.shutil.copyfile",
+                    side_effect=OSError(28, "No space left on device"),
+                ) as copyfile,
+            ):
+                with self.assertRaisesRegex(DiskSpaceReserveError, "disk full during copy"):
+                    stage_clips_locally(
+                        [clip], root / "stage", min_free_gb=2.0
+                    )
+            self.assertEqual(copyfile.call_count, 1)
+
+    def test_is_enospc(self) -> None:
+        self.assertTrue(_is_enospc(OSError(28, "No space left on device")))
+        self.assertFalse(_is_enospc(OSError(13, "Permission denied")))
 
     def test_batch_size_floor(self) -> None:
         self.assertEqual(plan_stage_batches(3, 0), [(0, 1), (1, 2), (2, 3)])

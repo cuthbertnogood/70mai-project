@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import re
 import shutil
 import subprocess
@@ -89,6 +90,19 @@ def ensure_disk_reserve(
             f"{copy_bytes / 1024**3:.2f} GB copy + "
             f"{pending_merge_bytes / 1024**3:.2f} GB merge headroom"
         )
+
+
+def _is_enospc(exc: BaseException) -> bool:
+    """True when the OS reported no space left on device."""
+    if isinstance(exc, OSError):
+        codes = {errno.ENOSPC}
+        edquot = getattr(errno, "EDQUOT", None)
+        if edquot is not None:
+            codes.add(edquot)
+        if exc.errno in codes:
+            return True
+    text = str(exc).lower()
+    return "no space left" in text or "not enough space" in text
 
 
 def format_log_line(msg: str) -> str:
@@ -1937,6 +1951,11 @@ def stage_clips_locally(
             except OSError as exc:
                 last_err = str(exc)
                 partial.unlink(missing_ok=True)
+                if _is_enospc(exc):
+                    # Mid-file ENOSPC: stop the copy conveyor (no blind retries).
+                    raise DiskSpaceReserveError(
+                        f"disk full during copy of {clip.path.name}: {exc}"
+                    ) from exc
                 time.sleep(0.5 * attempt)
                 continue
             log(
@@ -3166,7 +3185,18 @@ def _run_copy_merge_pipeline(
         nonlocal staged_inflight
         for job_i, (session_idx, chunk, out_path) in enumerate(merge_jobs, start=1):
             if disk_reserve_hit.is_set():
-                break
+                # Do not silently drop the rest of the queue — mark failed.
+                ready.put(
+                    (
+                        "copy_fail",
+                        session_idx,
+                        chunk,
+                        out_path,
+                        None,
+                        "disk reserve exhausted (earlier copy)",
+                    )
+                )
+                continue
             log_config_if_changed(log)
             live = import_settings()
             expected = sum(c.duration or 0.0 for c in chunk)
@@ -3629,7 +3659,14 @@ def export_event_clip(
             copy_bytes=clip.path.stat().st_size,
             min_free_gb=min_free_gb,
         )
-        shutil.copy2(clip.path, output_path)
+        try:
+            shutil.copy2(clip.path, output_path)
+        except OSError as exc:
+            if _is_enospc(exc):
+                raise DiskSpaceReserveError(
+                    f"disk full during copy of {clip.path.name}: {exc}"
+                ) from exc
+            raise
     except OSError as exc:
         log(f"  ERROR: {exc}")
         if progress:

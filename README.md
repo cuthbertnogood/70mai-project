@@ -236,7 +236,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 | `--profile` | `youtube` | `balanced` / `draft` / `quality` / `hevc` / `youtube` (default в `70mai_runtime.json`) |
 | `--privacy` | `unlisted` | YouTube privacy: `unlisted` (default, комментарии OK) / `private` / `public` |
 | `--chunk-minutes` | `120` | Длина ролика (~мин) |
-| `--min-free-gb` | `20` | Резерв на SSD: **import** сразу abort, если места не хватит (copy+merge headroom); **compose** — wait/prune/retry |
+| `--min-free-gb` | `20` | Резерв на SSD: **import/copy** — перед каждым SD→SSD файлом + abort на ENOSPC mid-copy (copy+merge headroom); **compose** — wait/prune/retry |
 | `--prune-merged` | `after-compose` | Удалять 10‑мин склейки: `after-compose` / `after-upload` / `off`. После полной заливки автопилот ещё раз чистит merges + `.merge_stage` + compose tmp |
 | `--repair` | `auto` | Чинить короткий Parking/Event merge: `auto` / `diagnose` / `off` |
 | `--skip-import` | off | Только compose+upload (merge уже на диске) |
