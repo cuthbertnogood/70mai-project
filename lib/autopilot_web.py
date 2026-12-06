@@ -812,6 +812,24 @@ def build_status_payload(
         }
         for p in procs
     ]
+    compose_panel: dict[str, Any] = {
+        "active": False,
+        "phase": "",
+        "title": "compose",
+        "rows": [],
+        "log_lines": [],
+    }
+    try:
+        from autopilot_dashboard import build_compose_panel
+
+        compose_panel = build_compose_panel(
+            temp_dir=temp_dir,
+            live=live if isinstance(live, dict) else None,
+            processes=procs,
+            rows=rows,
+        )
+    except Exception:
+        pass
     filemap = {
         "present": False,
         "total": 0,
@@ -874,6 +892,7 @@ def build_status_payload(
         "flash": flash,
         "live": live,
         "pipeline": pipeline,
+        "compose_panel": compose_panel,
         "processing": processing,
         "summary": {
             "chunks_done": chunks_done,
@@ -1092,6 +1111,21 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .pipeline-panel.current { border: 1px solid #3d5166; }
     .pipeline-panel h2 { margin: 0 0 .6rem; }
     .pipeline-panel.idle { opacity: .75; }
+    .compose-panel { background: #1a2332; border-radius: 8px; padding: .75rem 1rem; margin-bottom: 1rem; border: 1px solid #5a3d2a; }
+    .compose-panel.idle { opacity: .7; border-color: #3d5166; }
+    .compose-panel.stalled { border-color: #c0392b; }
+    .compose-panel h2 { margin: 0 0 .55rem; color: #e59866; }
+    .compose-head { display: flex; flex-wrap: wrap; gap: .65rem 1.25rem; align-items: baseline; margin-bottom: .55rem; }
+    .compose-title { font-weight: 650; font-size: .95rem; }
+    .compose-pct { font-size: 1.15rem; font-weight: 700; color: #e59866; }
+    .compose-rate { font-size: .82rem; color: #f8c471; }
+    .compose-bar { height: 8px; background: #243044; border-radius: 4px; overflow: hidden; margin-bottom: .65rem; }
+    .compose-bar > i { display: block; height: 100%; background: linear-gradient(90deg, #e59866, #f5b041); width: 0%; }
+    .compose-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .35rem .9rem; font-size: .78rem; }
+    .compose-grid .k { color: #8b9bb4; }
+    .compose-grid .v { color: #e7ecf3; word-break: break-all; }
+    .compose-log { margin-top: .65rem; font-size: .75rem; color: #a8d5a2; line-height: 1.45; }
+    .compose-idle { font-size: .82rem; color: #8b9bb4; }
     .pipeline-flow { display: flex; align-items: stretch; gap: 0; overflow-x: auto; padding-bottom: .25rem; }
     .pl-node { flex: 1 1 0; min-width: 9.5rem; background: #243044; border-radius: 6px; padding: .55rem .65rem; border: 2px solid transparent; }
     .pl-node.st-sd { border-color: #4a5768; }
@@ -1232,6 +1266,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="pipeline-panel current" id="pipeline-current-panel">
     <h2 id="pipeline-current-title">Сейчас</h2>
     <div class="pipeline-flow" id="pipeline-current"></div>
+  </section>
+  <section class="compose-panel idle" id="compose-panel" hidden>
+    <h2 id="compose-panel-title">Compose</h2>
+    <div id="compose-panel-body"></div>
   </section>
   <section class="pipeline-panel" id="pipeline-summary-panel">
     <h2>Вся карта</h2>
@@ -1401,6 +1439,51 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         'summary',
       );
     }
+    function renderComposePanel(panel) {
+      const el = document.getElementById('compose-panel');
+      const body = document.getElementById('compose-panel-body');
+      const titleEl = document.getElementById('compose-panel-title');
+      if (!el || !body) return;
+      const p = panel || {};
+      const active = !!p.active;
+      el.hidden = false;
+      el.classList.toggle('idle', !active);
+      el.classList.toggle('stalled', !!p.stalled);
+      titleEl.textContent = active
+        ? ('Compose' + (p.stalled ? ' · STALL' : '') + (p.title ? ' — ' + p.title : ''))
+        : 'Compose';
+      if (!active) {
+        body.innerHTML = '<div class="compose-idle">ожидание encode — когда compose стартует, здесь % · скорость · ETA · слоты / black fill</div>';
+        return;
+      }
+      const pct = (typeof p.percent === 'number') ? Math.max(0, Math.min(100, p.percent)) : null;
+      const rateBits = [];
+      if (p.speed) rateBits.push(p.speed);
+      if (p.elapsed) rateBits.push(p.elapsed);
+      if (p.eta) rateBits.push('ETA ' + p.eta);
+      let html = '<div class="compose-head">';
+      if (pct != null) html += `<div class="compose-pct">${esc(String(Math.round(pct)))}%</div>`;
+      if (p.position) html += `<div class="compose-title">${esc(p.position)}</div>`;
+      if (rateBits.length) html += `<div class="compose-rate">${esc(rateBits.join(' · '))}</div>`;
+      html += '</div>';
+      if (pct != null) {
+        html += `<div class="compose-bar"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+      }
+      const rows = p.rows || [];
+      if (rows.length) {
+        html += '<div class="compose-grid">' + rows.map(r =>
+          `<div><span class="k">${esc(r.k)}:</span> <span class="v">${esc(r.v)}</span></div>`
+        ).join('') + '</div>';
+      } else if (p.detail) {
+        html += `<div class="compose-idle">${esc(p.detail)}</div>`;
+      }
+      const logs = p.log_lines || [];
+      if (logs.length) {
+        html += '<div class="compose-log"><strong>лог encode</strong><br>' +
+          logs.map(esc).join('<br>') + '</div>';
+      }
+      body.innerHTML = html;
+    }
     function renderBlockGroups(el, groups) {
       el.innerHTML = (groups || []).map(g => {
         const blocks = (g.blocks || []).map(b => {
@@ -1551,6 +1634,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('subtitle').textContent =
         (phaseLabels[phase] || phase) + (run.message ? ' — ' + run.message : '');
       renderPipeline(data.pipeline);
+      renderComposePanel(data.compose_panel);
       applyProcessingHighlights(data.processing);
       const flash = data.flash || {};
       const flashBadge = document.getElementById('flash-badge');

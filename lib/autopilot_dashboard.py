@@ -3528,6 +3528,317 @@ def format_compose_detail(
     return short, detail_line
 
 
+_COMPOSE_SLOTS_RE = re.compile(
+    r"Slots:\s+(\d+)\s+\(missing front=(\d+),\s*back=(\d+),"
+    r"\s*max pair spread=([\d.]+)s\)"
+)
+_COMPOSE_BLACK_RE = re.compile(
+    r"Black fill:\s+front=([\d.]+)s\s+\(max ([\d.]+)s\),\s*"
+    r"back=([\d.]+)s\s+\(max ([\d.]+)s\)"
+)
+_COMPOSE_WINDOW_RE = re.compile(
+    r"Window clips:\s+front\s+(\d+)/(\d+),\s+back\s+(\d+)/(\d+)"
+)
+_COMPOSE_DURATION_RE = re.compile(
+    r"Duration:\s+([\d.]+)\s+sec\s+\(([^)]+)\)"
+)
+_COMPOSE_ATTEMPT_RE = re.compile(r"Attempt:\s+(.+)$")
+_COMPOSE_SYNC_RE = re.compile(r"\[sync\]\s+(.+)$")
+_COMPOSE_ALIGNED_RE = re.compile(r"Aligned timeline compose")
+
+
+def parse_compose_meta_from_log(temp_dir: Path | None) -> dict[str, str]:
+    """Slots / black-fill / attempt / sync lines from the latest compose log."""
+    if temp_dir is None:
+        return {}
+    meta: dict[str, str] = {}
+    for path in _compose_log_paths(temp_dir)[:6]:
+        text = _tail_text(path, max_bytes=120_000)
+        if not text:
+            continue
+        found_aligned = False
+        for line in text.splitlines():
+            body = _split_log_ts(line)[1].strip() or line.strip()
+            if _COMPOSE_ALIGNED_RE.search(body):
+                found_aligned = True
+                meta.clear()
+                meta["mode"] = "aligned Front↑+Back↓"
+            m = _COMPOSE_DURATION_RE.search(body)
+            if m:
+                meta["duration"] = m.group(2).strip()
+            m = _COMPOSE_SLOTS_RE.search(body)
+            if m:
+                meta["slots"] = (
+                    f"{m.group(1)} слотов · missing F={m.group(2)} B={m.group(3)} "
+                    f"· spread {m.group(4)}s"
+                )
+            m = _COMPOSE_BLACK_RE.search(body)
+            if m:
+                meta["black_fill"] = (
+                    f"front {m.group(1)}s (max {m.group(2)}s) · "
+                    f"back {m.group(3)}s (max {m.group(4)}s)"
+                )
+            m = _COMPOSE_WINDOW_RE.search(body)
+            if m:
+                meta["window_clips"] = (
+                    f"front {m.group(1)}/{m.group(2)} · "
+                    f"back {m.group(3)}/{m.group(4)}"
+                )
+            m = _COMPOSE_ATTEMPT_RE.search(body)
+            if m:
+                meta["attempt"] = m.group(1).strip()
+            m = _COMPOSE_SYNC_RE.search(body)
+            if m:
+                meta["sync"] = m.group(1).strip()
+        if found_aligned or meta:
+            break
+    return meta
+
+
+def _compose_output_size_txt(output_bytes: int | float | None) -> str:
+    if not isinstance(output_bytes, (int, float)) or output_bytes <= 0:
+        return ""
+    mb = float(output_bytes) / (1024 * 1024)
+    if mb >= 1024:
+        return f"{mb / 1024:.2f} GB"
+    return f"{mb:.0f} MB"
+
+
+def build_compose_panel(
+    *,
+    temp_dir: Path | None,
+    live: dict | None,
+    processes: list | None = None,
+    rows: list | None = None,
+) -> dict:
+    """Structured compose block for the web Dashboard («Compose» panel)."""
+    st = live if isinstance(live, dict) else {}
+    phase = str(st.get("phase") or "")
+    procs = processes or []
+    compose_alive = False
+    proc_info: dict | None = None
+    for proc in procs:
+        role = (
+            str(getattr(proc, "role", None) or "")
+            if not isinstance(proc, dict)
+            else str(proc.get("role") or "")
+        )
+        tip = (
+            str(getattr(proc, "tip", None) or "")
+            if not isinstance(proc, dict)
+            else str(proc.get("tip") or "")
+        )
+        if role == "compose" or (role == "ffmpeg" and "encode" in tip):
+            compose_alive = True
+            pid = (
+                getattr(proc, "pid", None)
+                if not isinstance(proc, dict)
+                else proc.get("pid")
+            )
+            up = (
+                getattr(proc, "etime_sec", None)
+                if not isinstance(proc, dict)
+                else proc.get("uptime_sec")
+            )
+            proc_info = {
+                "role": role,
+                "pid": pid,
+                "uptime": (
+                    _human_etime_seconds(int(up))
+                    if isinstance(up, (int, float)) and up >= 0
+                    else ""
+                ),
+                "tip": tip[:80],
+            }
+            break
+
+    active = phase in ("compose", "stall") or compose_alive
+    if not active:
+        return {
+            "active": False,
+            "phase": "",
+            "stalled": False,
+            "title": "compose",
+            "percent": None,
+            "position": "",
+            "speed": "",
+            "eta": "",
+            "elapsed": "",
+            "output_bytes": None,
+            "output_size": "",
+            "output_path": "",
+            "detail": "",
+            "short": "",
+            "meta": {},
+            "process": proc_info,
+            "log_lines": [],
+            "rows": [],
+        }
+
+    log_detail = parse_compose_log_detail(temp_dir, since=_compose_log_since(st))
+    trip_idx = st.get("trip_index")
+    trip_label = (
+        f"trip_{int(trip_idx):02d}"
+        if isinstance(trip_idx, int) and trip_idx > 0
+        else ""
+    )
+    short, detail_line = format_compose_detail(
+        st, log_detail=log_detail, trip_label=trip_label
+    )
+    meta = parse_compose_meta_from_log(temp_dir)
+
+    record_type = str(st.get("record_type") or "").strip()
+    chunk = st.get("chunk_index")
+    title_bits: list[str] = []
+    if rows:
+        for row in rows:
+            rt = str(_row_field_safe(row, "record_type") or "")
+            ci = _row_field_safe(row, "chunk_index")
+            if rt == record_type and ci == chunk:
+                disp = _row_field_safe(row, "chunk_display_index")
+                total = _row_field_safe(row, "chunk_total")
+                if isinstance(disp, int) and isinstance(total, int) and disp and total:
+                    title_bits.append(f"р{disp}/{total}")
+                break
+    if record_type:
+        title_bits.append(record_type)
+    if trip_label:
+        title_bits.append(trip_label)
+    title = " · ".join(title_bits) if title_bits else "compose"
+
+    pct = None
+    if isinstance(st.get("percent"), (int, float)):
+        pct = float(st["percent"])
+    elif log_detail and isinstance(log_detail.get("percent"), (int, float)):
+        pct = float(log_detail["percent"])
+
+    speed = st.get("speed") if isinstance(st.get("speed"), (int, float)) else None
+    if speed is None and log_detail:
+        speed = log_detail.get("speed")
+    speed_txt = ""
+    if isinstance(speed, (int, float)) and speed > 0:
+        unit = str(st.get("speed_unit") or (log_detail or {}).get("speed_unit") or "x")
+        speed_txt = f"{float(speed):.2f}x" if unit == "x" else f"{float(speed):.1f} {unit}"
+
+    eta = str(st.get("eta") or (log_detail or {}).get("eta") or "").strip()
+    elapsed = str(st.get("elapsed") or (log_detail or {}).get("elapsed") or "").strip()
+    position = str((log_detail or {}).get("position") or "").strip()
+    out_b = st.get("output_bytes")
+    out_size = _compose_output_size_txt(out_b)
+    stalled = bool(st.get("stalled")) or phase == "stall"
+
+    out_path = ""
+    if (
+        temp_dir is not None
+        and record_type
+        and isinstance(chunk, int)
+        and isinstance(trip_idx, int)
+        and trip_idx > 0
+    ):
+        try:
+            path = resolve_compose_trip_path(
+                temp_dir, record_type, int(chunk), int(trip_idx)
+            )
+            out_path = str(path) if path else ""
+            if path and path.is_file() and not out_size:
+                out_size = _compose_output_size_txt(path.stat().st_size)
+                out_b = path.stat().st_size
+        except OSError:
+            pass
+
+    log_lines: list[str] = []
+    if temp_dir is not None:
+        for line in collect_live_log_lines(temp_dir, limit=6):
+            low = line.lower()
+            if any(
+                tok in low
+                for tok in (
+                    "encode",
+                    "encoding",
+                    "compose",
+                    "slots:",
+                    "black fill",
+                    "[sync]",
+                    "aligned",
+                    "attempt:",
+                    "window clips",
+                    "front lane",
+                    "back lane",
+                )
+            ):
+                log_lines.append(line)
+        if not log_lines:
+            log_lines = collect_live_log_lines(temp_dir, limit=3)
+
+    rows_kv: list[dict[str, str]] = []
+    if isinstance(pct, (int, float)):
+        rows_kv.append({"k": "Прогресс", "v": f"{pct:.0f}%"})
+    if position:
+        rows_kv.append({"k": "Позиция", "v": position})
+    if speed_txt:
+        rows_kv.append({"k": "Скорость", "v": speed_txt})
+    if elapsed:
+        rows_kv.append({"k": "Прошло", "v": elapsed})
+    if eta:
+        rows_kv.append({"k": "ETA", "v": eta})
+    if out_size:
+        rows_kv.append({"k": "Файл", "v": out_size})
+    if meta.get("duration"):
+        rows_kv.append({"k": "Длительность", "v": meta["duration"]})
+    if meta.get("mode"):
+        rows_kv.append({"k": "Режим", "v": meta["mode"]})
+    if meta.get("slots"):
+        rows_kv.append({"k": "Слоты", "v": meta["slots"]})
+    if meta.get("black_fill"):
+        rows_kv.append({"k": "Black fill", "v": meta["black_fill"]})
+    if meta.get("window_clips"):
+        rows_kv.append({"k": "Клипы окна", "v": meta["window_clips"]})
+    if meta.get("attempt"):
+        rows_kv.append({"k": "Попытка", "v": meta["attempt"]})
+    if meta.get("sync"):
+        rows_kv.append({"k": "Sync", "v": meta["sync"]})
+    if proc_info and proc_info.get("pid"):
+        up = proc_info.get("uptime") or ""
+        rows_kv.append(
+            {
+                "k": "Процесс",
+                "v": f"{proc_info['role']} pid {proc_info['pid']}"
+                + (f" · {up}" if up else ""),
+            }
+        )
+    if out_path:
+        rows_kv.append({"k": "Выход", "v": out_path})
+    if detail_line and not any(r["v"] == detail_line for r in rows_kv):
+        rows_kv.insert(0, {"k": "Сводка", "v": detail_line})
+
+    return {
+        "active": True,
+        "phase": "stall" if stalled else "compose",
+        "stalled": stalled,
+        "title": title,
+        "percent": pct,
+        "position": position,
+        "speed": speed_txt,
+        "eta": eta,
+        "elapsed": elapsed,
+        "output_bytes": int(out_b) if isinstance(out_b, (int, float)) else None,
+        "output_size": out_size,
+        "output_path": out_path,
+        "detail": detail_line or short or "",
+        "short": short,
+        "meta": meta,
+        "process": proc_info,
+        "log_lines": log_lines,
+        "rows": rows_kv,
+    }
+
+
+def _row_field_safe(row: object, key: str, default: object = None) -> object:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
 def format_upload_detail(
     st: dict | None,
     *,
