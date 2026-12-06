@@ -61,10 +61,21 @@ def reset_sd_import_progress(
         return 0
     cleared = 0
     labels = list(types) if types else ["Normal", "Event", "Parking"]
-    for label in labels:
-        path = sd_import_state_path(source, label)
-        if not path.is_file():
+    paths: list[Path] = [sd_import_state_path(source, label) for label in labels]
+    # Also clear combined leftovers like import_Normal_Event_Parking.state.json.
+    try:
+        paths.extend(sorted(root.glob("import_*.state.json")))
+    except OSError:
+        pass
+    seen: set[Path] = set()
+    for path in paths:
+        try:
+            path = path.resolve()
+        except OSError:
             continue
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):

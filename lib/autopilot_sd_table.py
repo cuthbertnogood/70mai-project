@@ -184,6 +184,32 @@ def _covered_sec(
     return total
 
 
+def _entry_done_on_host(
+    entry: dict[str, Any],
+    ssd: dict[str, list[tuple[datetime, datetime]]],
+    *,
+    require_host: bool,
+) -> bool:
+    """Ledger «merged/skipped» counts only when the merge is really on SSD.
+
+    After «Перезапуск» / wipe the SD ledger may still say merged; without a
+    host file the trip must not look imported.
+    """
+    if entry.get("status") not in DONE_MERGE_STATUSES:
+        return False
+    if not require_host:
+        return True
+    cam = str(entry.get("camera") or "")
+    wins = ssd.get(cam) or []
+    if not wins:
+        return False
+    e_start = entry.get("start")
+    e_end = entry.get("end")
+    if not e_start or not e_end:
+        return False
+    return any(w0 < e_end and w1 > e_start for w0, w1 in wins)
+
+
 def _import_status(
     entries: list[dict[str, Any]],
     ssd: dict[str, list[tuple[datetime, datetime]]],
@@ -192,6 +218,7 @@ def _import_status(
     end: datetime,
     duration_sec: float,
     single: bool,
+    require_host: bool = False,
 ) -> tuple[str, str]:
     """Import state of one trip: merge ledger first, SSD files as fallback."""
     if single:
@@ -208,7 +235,8 @@ def _import_status(
         done_cams = {
             e["camera"]
             for e in overlapping
-            if e["status"] in DONE_MERGE_STATUSES and int(e["clip_count"] or 0) > 1
+            if _entry_done_on_host(e, ssd, require_host=require_host)
+            and int(e.get("clip_count") or 0) > 1
         }
         ssd_cams = {cam for cam, wins in ssd.items() if wins}
         done_cams |= ssd_cams
@@ -229,17 +257,25 @@ def _import_status(
     ]
 
     if relevant:
-        done = sum(1 for e in relevant if e["status"] in DONE_MERGE_STATUSES)
+        done = sum(
+            1
+            for e in relevant
+            if _entry_done_on_host(e, ssd, require_host=require_host)
+        )
         total = len(relevant)
-        if done == total:
+        if done == total and total > 0:
             return "imported", f"{_IMPORT_LABELS['imported']} ({done}/{total} файлов)"
         if any(e["status"] == "failed" for e in relevant):
             return "failed", f"{_IMPORT_LABELS['failed']} ({done}/{total} файлов)"
         if done:
             return "partial", f"{_IMPORT_LABELS['partial']} ({done}/{total} файлов)"
-        return "pending", f"{_IMPORT_LABELS['pending']} (0/{total} файлов)"
+        # Stale ledger «merged» with nothing on SSD → fall through to host scan.
+        if not require_host:
+            return "pending", f"{_IMPORT_LABELS['pending']} (0/{total} файлов)"
 
     if not ssd or duration_sec <= 0:
+        if relevant and not require_host:
+            return "pending", f"{_IMPORT_LABELS['pending']} (0/{len(relevant)} файлов)"
         return "none", _IMPORT_LABELS["none"]
 
     pct = min(_covered_sec(w, start, end) for w in ssd.values()) / duration_sec
@@ -247,6 +283,8 @@ def _import_status(
         return "imported", f"{_IMPORT_LABELS['imported']} (merge на SSD)"
     if pct > 0.05:
         return "partial", f"{_IMPORT_LABELS['partial']} (на SSD ~{pct * 100:.0f}%)"
+    if relevant:
+        return "pending", f"{_IMPORT_LABELS['pending']} (0/{len(relevant)} файлов)"
     return "none", _IMPORT_LABELS["none"]
 
 
@@ -283,6 +321,7 @@ def _annotate_import_status(
     ssd: dict[str, list[tuple[datetime, datetime]]],
     single: bool,
     planned: list[tuple[datetime, datetime]] | None = None,
+    require_host: bool = False,
 ) -> None:
     plan_windows = planned or []
     for row in rows:
@@ -304,6 +343,7 @@ def _annotate_import_status(
             end=end,
             duration_sec=float(row.get("duration_sec") or 0.0),
             single=single,
+            require_host=require_host,
         )
         # Align with left panel + file map: in-plan but not imported → pending.
         if status == "none" and (
@@ -489,6 +529,9 @@ def build_sd_card_payload(
             ssd=_ssd_merge_windows(video_dir, record_type),
             single=record_type in SINGLE_VIDEO_TYPES,
             planned=planned.get(record_type, []),
+            # When Dashboard has a host video_dir, never trust SD ledger alone
+            # (stale «merged» after wipe/restart painted hundreds of false clips).
+            require_host=video_dir is not None,
         )
         trips.extend(rows)
 

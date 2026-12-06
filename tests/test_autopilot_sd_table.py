@@ -205,6 +205,37 @@ class AutopilotSdTableTests(unittest.TestCase):
             self.assertEqual(with_plan["trips"][0]["import_status"], "pending")
             self.assertIn("плане", with_plan["trips"][0]["import_label"])
 
+    def test_stale_ledger_merged_ignored_when_host_empty(self) -> None:
+        """After wipe/restart SD ledger may still say merged — need files on SSD."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            video = Path(tmp) / "video"
+            video.mkdir()
+            front = root / "Normal" / "Front"
+            front.mkdir(parents=True)
+            (front / "NO20260814-100000-000001F.MP4").write_bytes(b"x" * 10)
+            (front / "NO20260814-100100-000002F.MP4").write_bytes(b"x" * 10)
+            state_dir = sd_import_dir(root)
+            state_dir.mkdir(parents=True, exist_ok=True)
+            state = {
+                "files": {
+                    "Normal/Front/NO_20260814-100000_100100_F.mp4": {
+                        "status": "merged",
+                        "clip_count": 2,
+                    }
+                }
+            }
+            (state_dir / "import_Normal.state.json").write_text(
+                json.dumps(state), encoding="utf-8"
+            )
+            payload = build_sd_card_payload(
+                root, ["Normal"], video_dir=video, ttl_sec=0
+            )
+            self.assertIn(
+                payload["trips"][0]["import_status"],
+                ("none", "pending"),
+            )
+
     def test_stale_event_mega_merge_is_not_imported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
