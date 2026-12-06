@@ -1651,6 +1651,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const counts = pa.counts || {};
         const countBits = Object.keys(counts).map(k => k + '=' + counts[k]).join(' · ');
         const metaBits = [];
+        if (pa.mode === 'background') metaBits.push('фон');
         if (pa.total) metaBits.push('всего ' + pa.total);
         if (countBits) metaBits.push(countBits);
         if (pa.latest_bottleneck) metaBits.push(pa.latest_bottleneck);
@@ -1659,7 +1660,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         if (metaBits.length) {
           html += '<div class="pa-meta">' + esc(metaBits.join(' · ')) + '</div>';
         } else {
-          html += '<div class="pa-meta">отдельный лог problems.jsonl · анализ ошибок и bottleneck</div>';
+          html += '<div class="pa-meta">фоновый анализ problems.jsonl · ошибки и bottleneck</div>';
         }
         if (problemLines.length) {
           html += problemLines.map(esc).join('<br>');

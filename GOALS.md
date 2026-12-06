@@ -108,7 +108,7 @@ Watchdog `./scripts/watch_publish_all_70mai.sh` — **legacy**; для Parking �
 
 **`scripts/autopilot.sh`** — оркестратор с веб-Dashboard на `127.0.0.1`: ждёт флешку и кнопку **Импорт** → import → compose → YouTube → idle. Управление: **Импорт** / **Перезапуск** / Stop / Skip / Repair / Quit. Автозапуска импорта нет. Hot-reload без ручного рестарта: UI/API — in-process по mtime; `autopilot.py` + publish/import/compose — внешний parent перезапускает `--worker` (и продолжает импорт, если он шёл). Резерв диска (`min_free_gb`, default **10 GB**) меняется с веб-Dashboard на лету.
 
-**Лог проблем:** `lib/problem_log.py` сканирует `publish_all.log` / `repair_log.jsonl` / `bad_clips.jsonl` / upload-diag / статус конвейеров → пишет `video/Output/.publish_tmp/problems.jsonl` + `problems_analysis.json`. Autopilot (и dashboard-only) держит **фоновый watcher** (~15 с), так что анализ идёт без открытия UI; веб всегда показывает блок **«Проблемы / узкие места»** (отдельно от «Сбои»; recent по времени события).
+**Лог проблем:** `lib/problem_log.py` сканирует `publish_all.log` / `repair_log.jsonl` / `bad_clips.jsonl` / upload-diag / статус конвейеров → пишет `video/Output/.publish_tmp/problems.jsonl` + `problems_analysis.json`. Autopilot (и dashboard-only) держит **фоновый watcher** (~15 с) — основной источник анализа (`mode=background`); веб/TTY читают кэш, если он свежий (<~30 с), и не сканируют логи на каждый poll. Блок **«Проблемы / узкие места»** отдельно от «Сбои».
 
 **Новая флешка:** wipe старых merge/compose на хосте + сброс «Вся карта»; старт только по **Импорт**.
 

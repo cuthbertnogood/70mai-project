@@ -12,12 +12,14 @@ from datetime import datetime
 from pathlib import Path
 
 from problem_log import (
+    analysis_is_fresh,
     analyze_problem_log,
     append_problem,
     collect_problem_payload,
     problem_analysis_path,
     problem_log_path,
     read_recent_problems,
+    refresh_problem_log,
     start_problem_log_watcher,
     sync_problem_log,
 )
@@ -151,6 +153,28 @@ class ProblemLogTests(unittest.TestCase):
             problem_analysis_path(self.temp).read_text(encoding="utf-8")
         )
         self.assertGreaterEqual(int(analysis.get("total") or 0), 1)
+        self.assertEqual(analysis.get("mode"), "background")
+
+    def test_ui_payload_skips_resync_when_analysis_fresh(self) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        (self.temp / "publish_all.log").write_text(
+            f"{now} ERROR: first boom\n",
+            encoding="utf-8",
+        )
+        refresh_problem_log(self.temp)
+        self.assertTrue(analysis_is_fresh(self.temp))
+        # New line after background tick — UI path must not pick it up while fresh.
+        (self.temp / "publish_all.log").write_text(
+            f"{now} ERROR: first boom\n"
+            f"{now} ERROR: second boom while fresh\n",
+            encoding="utf-8",
+        )
+        payload = collect_problem_payload(self.temp, limit=20)
+        joined = "\n".join(payload["lines"])
+        self.assertIn("first boom", joined)
+        self.assertNotIn("second boom while fresh", joined)
+        forced = collect_problem_payload(self.temp, limit=20, sync=True)
+        self.assertIn("second boom while fresh", "\n".join(forced["lines"]))
 
     def test_recent_sorted_by_event_time(self) -> None:
         # Append-order puts the old error last; UI/analysis must prefer event time.

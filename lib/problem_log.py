@@ -29,6 +29,8 @@ _DEFAULT_UI_LIMIT = 12
 _BOTTLENECK_DEDUP_SEC = 120
 # Background scan while Autopilot (or dashboard-only) is up.
 DEFAULT_WATCH_INTERVAL_SEC = 15.0
+# UI may skip re-scan when background analysis is newer than this.
+_ANALYSIS_FRESH_SEC = DEFAULT_WATCH_INTERVAL_SEC * 2
 
 _FAIL_RE = re.compile(
     r"(?:ERROR:|✗ merge failed|Import failed|Import had merge failure|"
@@ -655,20 +657,66 @@ def collect_problem_lines(
     return [format_problem_line(e) for e in read_recent_problems(temp_dir, limit=limit)]
 
 
+def _load_saved_analysis(temp_dir: Path) -> dict[str, Any] | None:
+    path = problem_analysis_path(temp_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _analysis_age_sec(temp_dir: Path) -> float | None:
+    path = problem_analysis_path(temp_dir)
+    if not path.is_file():
+        return None
+    try:
+        return max(0.0, datetime.now().timestamp() - path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def analysis_is_fresh(
+    temp_dir: Path, *, max_age_sec: float = _ANALYSIS_FRESH_SEC
+) -> bool:
+    age = _analysis_age_sec(temp_dir)
+    return age is not None and age <= max_age_sec
+
+
 def collect_problem_payload(
     temp_dir: Path,
     *,
     source: Path | None = None,
     limit: int = _DEFAULT_UI_LIMIT,
+    sync: bool | None = None,
 ) -> dict[str, Any]:
-    """Sync → analyze → return Dashboard fields."""
-    try:
-        sync_problem_log(temp_dir, source=source)
-    except Exception:
-        pass
-    try:
-        analysis = analyze_problem_log(temp_dir)
-    except Exception:
+    """Return Dashboard fields.
+
+    ``sync=None`` (default): re-scan only when saved analysis is stale —
+    background watcher is the primary updater; UI polls stay cheap.
+    ``sync=True`` forces a scan; ``sync=False`` only reads disk.
+    """
+    do_sync = bool(sync) if sync is not None else not analysis_is_fresh(temp_dir)
+    analysis: dict[str, Any]
+    if do_sync:
+        try:
+            sync_problem_log(temp_dir, source=source)
+        except Exception:
+            pass
+        try:
+            analysis = analyze_problem_log(temp_dir)
+        except Exception:
+            analysis = {}
+    else:
+        analysis = _load_saved_analysis(temp_dir) or {}
+        if not analysis:
+            try:
+                analysis = analyze_problem_log(temp_dir)
+            except Exception:
+                analysis = {}
+    if not analysis:
         analysis = {
             "total": 0,
             "counts": {},
@@ -699,10 +747,20 @@ def refresh_problem_log(
         analysis = analyze_problem_log(temp_dir)
     except Exception:
         analysis = {"total": 0, "counts": {}, "added": added}
-    if isinstance(analysis, dict):
-        analysis = dict(analysis)
-        analysis["added"] = added
-    return analysis if isinstance(analysis, dict) else {"added": added}
+    if not isinstance(analysis, dict):
+        return {"added": added, "mode": "background"}
+    analysis = dict(analysis)
+    analysis["added"] = added
+    analysis["mode"] = "background"
+    try:
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        problem_analysis_path(temp_dir).write_text(
+            json.dumps(analysis, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return analysis
 
 
 def start_problem_log_watcher(
