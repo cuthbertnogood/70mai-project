@@ -827,6 +827,7 @@ def build_status_payload(
             live=live if isinstance(live, dict) else None,
             processes=procs,
             rows=rows,
+            types=types,
         )
     except Exception:
         pass
@@ -1126,6 +1127,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .compose-grid .v { color: #e7ecf3; word-break: break-all; }
     .compose-log { margin-top: .65rem; font-size: .75rem; color: #a8d5a2; line-height: 1.45; }
     .compose-idle { font-size: .82rem; color: #8b9bb4; }
+    .compose-map { margin-top: .75rem; padding-top: .55rem; border-top: 1px solid #243044; }
+    .compose-map-head { font-size: .78rem; color: #8b9bb4; margin-bottom: .35rem; }
+    .compose-map .blockmap-legend { margin-bottom: .4rem; }
     .pipeline-flow { display: flex; align-items: stretch; gap: 0; overflow-x: auto; padding-bottom: .25rem; }
     .pl-node { flex: 1 1 0; min-width: 9.5rem; background: #243044; border-radius: 6px; padding: .55rem .65rem; border: 2px solid transparent; }
     .pl-node.st-sd { border-color: #4a5768; }
@@ -1439,6 +1443,36 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         'summary',
       );
     }
+    function composeFilemapHtml(fm) {
+      const map = fm || {};
+      const groups = (map.groups || []).map(g => ({ ...g, camera: '2cam MP4' }));
+      const counts = map.counts || {};
+      const legendItems = bmStatusOrder.filter(k => counts[k]).map(k =>
+        `<span class="st-${esc(k)}"><i class="bm-swatch"></i>${esc(bmStatusLabels[k] || k)} ${counts[k]}</span>`
+      );
+      legendItems.push('<span class="st-processing"><i class="bm-swatch"></i>в работе</span>');
+      const head = `Карта файлов compose · ${esc(String(map.files || 0))} MP4` +
+        (map.size && map.size !== '—' ? ` · ${esc(map.size)}` : '');
+      let html = `<div class="compose-map"><div class="compose-map-head">${head}</div>`;
+      html += `<div class="blockmap-legend">${legendItems.join('')}</div>`;
+      html += `<div id="compose-panel-map">`;
+      if (groups.length) {
+        html += groups.map(g => {
+          const blocks = (g.blocks || []).map(b => {
+            const procLabel = b.proc || (b.active ? 'сейчас в работе' : '');
+            const proc = procLabel ? ` · ${procLabel}` : '';
+            const cls = `st-${esc(b.st)}${b.active ? ' processing' : ''}`;
+            return `<i class="${cls}" data-n="${esc(b.n)}" data-rt="${esc(g.record_type)}" data-cam="compose" title="${esc(b.n)} · ${esc(b.t)} · ${esc(b.s)} · ${esc(bmStatusLabels[b.st] || b.st)}${esc(proc)}"></i>`;
+          }).join('');
+          const noun = g.count === 1 ? 'файл' : 'файлов';
+          return `<div class="bm-group"><div class="bm-head">${esc(g.record_type)} · ${esc(g.camera)} — ${g.count} ${noun}</div><div class="bm-grid">${blocks}</div></div>`;
+        }).join('');
+      } else {
+        html += '<div class="bm-empty">нет compose / upload MP4</div>';
+      }
+      html += '</div></div>';
+      return html;
+    }
     function renderComposePanel(panel) {
       const el = document.getElementById('compose-panel');
       const body = document.getElementById('compose-panel-body');
@@ -1452,36 +1486,38 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       titleEl.textContent = active
         ? ('Compose' + (p.stalled ? ' · STALL' : '') + (p.title ? ' — ' + p.title : ''))
         : 'Compose';
+      let html = '';
       if (!active) {
-        body.innerHTML = '<div class="compose-idle">ожидание encode — когда compose стартует, здесь % · скорость · ETA · слоты / black fill</div>';
-        return;
+        html = '<div class="compose-idle">ожидание encode — когда compose стартует, здесь % · скорость · ETA · слоты / black fill</div>';
+      } else {
+        const pct = (typeof p.percent === 'number') ? Math.max(0, Math.min(100, p.percent)) : null;
+        const rateBits = [];
+        if (p.speed) rateBits.push(p.speed);
+        if (p.elapsed) rateBits.push(p.elapsed);
+        if (p.eta) rateBits.push('ETA ' + p.eta);
+        html = '<div class="compose-head">';
+        if (pct != null) html += `<div class="compose-pct">${esc(String(Math.round(pct)))}%</div>`;
+        if (p.position) html += `<div class="compose-title">${esc(p.position)}</div>`;
+        if (rateBits.length) html += `<div class="compose-rate">${esc(rateBits.join(' · '))}</div>`;
+        html += '</div>';
+        if (pct != null) {
+          html += `<div class="compose-bar"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+        }
+        const rows = p.rows || [];
+        if (rows.length) {
+          html += '<div class="compose-grid">' + rows.map(r =>
+            `<div><span class="k">${esc(r.k)}:</span> <span class="v">${esc(r.v)}</span></div>`
+          ).join('') + '</div>';
+        } else if (p.detail) {
+          html += `<div class="compose-idle">${esc(p.detail)}</div>`;
+        }
+        const logs = p.log_lines || [];
+        if (logs.length) {
+          html += '<div class="compose-log"><strong>лог encode</strong><br>' +
+            logs.map(esc).join('<br>') + '</div>';
+        }
       }
-      const pct = (typeof p.percent === 'number') ? Math.max(0, Math.min(100, p.percent)) : null;
-      const rateBits = [];
-      if (p.speed) rateBits.push(p.speed);
-      if (p.elapsed) rateBits.push(p.elapsed);
-      if (p.eta) rateBits.push('ETA ' + p.eta);
-      let html = '<div class="compose-head">';
-      if (pct != null) html += `<div class="compose-pct">${esc(String(Math.round(pct)))}%</div>`;
-      if (p.position) html += `<div class="compose-title">${esc(p.position)}</div>`;
-      if (rateBits.length) html += `<div class="compose-rate">${esc(rateBits.join(' · '))}</div>`;
-      html += '</div>';
-      if (pct != null) {
-        html += `<div class="compose-bar"><i style="width:${pct.toFixed(1)}%"></i></div>`;
-      }
-      const rows = p.rows || [];
-      if (rows.length) {
-        html += '<div class="compose-grid">' + rows.map(r =>
-          `<div><span class="k">${esc(r.k)}:</span> <span class="v">${esc(r.v)}</span></div>`
-        ).join('') + '</div>';
-      } else if (p.detail) {
-        html += `<div class="compose-idle">${esc(p.detail)}</div>`;
-      }
-      const logs = p.log_lines || [];
-      if (logs.length) {
-        html += '<div class="compose-log"><strong>лог encode</strong><br>' +
-          logs.map(esc).join('<br>') + '</div>';
-      }
+      html += composeFilemapHtml(p.filemap);
       body.innerHTML = html;
     }
     function renderBlockGroups(el, groups) {
@@ -1505,7 +1541,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const on = clipSet.has(key);
         el.classList.toggle('processing', on);
       });
-      document.querySelectorAll('#bm-host-groups .bm-grid i[data-n], #bm-compose-groups .bm-grid i[data-n]').forEach(el => {
+      document.querySelectorAll('#bm-host-groups .bm-grid i[data-n], #bm-compose-groups .bm-grid i[data-n], #compose-panel-map .bm-grid i[data-n]').forEach(el => {
         const on = hostSet.has(el.dataset.n);
         el.classList.toggle('processing', on);
         if (on) {

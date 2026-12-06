@@ -49,7 +49,11 @@ class ComposePanelTests(unittest.TestCase):
 
     def test_build_compose_panel_active(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / ".publish_tmp"
+            root.mkdir()
+            trip_dir = root / "Parking" / "chunk_01"
+            trip_dir.mkdir(parents=True)
+            (trip_dir / "trip_02.mp4").write_bytes(b"x" * 4096)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             (root / "publish_all.log").write_text(
                 f"{now} Encode: [████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░] "
@@ -81,13 +85,18 @@ class ComposePanelTests(unittest.TestCase):
                     "chunk_display_index": 3,
                     "chunk_total": 5,
                     "status": "compose",
+                    "trip_index": 2,
                 }
             ]
             procs = [
                 PipelineProc(42, 600, "ffmpeg", "ffmpeg encode trip_02.mp4"),
             ]
             panel = build_compose_panel(
-                temp_dir=root, live=live, processes=procs, rows=rows
+                temp_dir=root,
+                live=live,
+                processes=procs,
+                rows=rows,
+                types=["Parking"],
             )
             self.assertTrue(panel["active"])
             self.assertIn("р3/5", panel["title"])
@@ -103,6 +112,13 @@ class ComposePanelTests(unittest.TestCase):
             self.assertIn("Попытка", keys)
             self.assertIn("Процесс", keys)
             self.assertEqual(panel["process"]["pid"], 42)
+            fm = panel["filemap"]
+            self.assertEqual(fm["files"], 1)
+            self.assertEqual(len(fm["groups"]), 1)
+            block = fm["groups"][0]["blocks"][0]
+            self.assertEqual(block["n"], "trip_02.mp4")
+            self.assertTrue(block["active"])
+            self.assertEqual(block["proc"], "compose")
 
     def test_build_compose_panel_idle(self) -> None:
         panel = build_compose_panel(
@@ -113,6 +129,7 @@ class ComposePanelTests(unittest.TestCase):
         )
         self.assertFalse(panel["active"])
         self.assertEqual(panel["rows"], [])
+        self.assertEqual(panel["filemap"]["files"], 0)
 
 
 if __name__ == "__main__":

@@ -3604,12 +3604,53 @@ def _compose_output_size_txt(output_bytes: int | float | None) -> str:
     return f"{mb:.0f} MB"
 
 
+def _compose_panel_filemap(
+    *,
+    temp_dir: Path | None,
+    live: dict | None,
+    rows: list | None,
+    types: list[str] | None,
+) -> dict:
+    """trip_*.mp4 block map for the Compose panel (local disk, cheap)."""
+    empty = {"files": 0, "size": "—", "groups": [], "counts": {}}
+    if temp_dir is None:
+        return empty
+    type_list = list(types) if types else ["Normal", "Event", "Parking"]
+    try:
+        from autopilot_file_map import _host_compose_groups
+        from import_70mai import format_file_size
+    except ImportError:
+        return empty
+    try:
+        files, nbytes, groups = _host_compose_groups(
+            temp_dir,
+            type_list,
+            rows=rows or [],
+            live=live if isinstance(live, dict) else None,
+        )
+    except Exception:
+        return empty
+    counts: dict[str, int] = {}
+    for group in groups:
+        for block in group.get("blocks") or []:
+            st = str(block.get("st") or "")
+            if st:
+                counts[st] = counts.get(st, 0) + 1
+    return {
+        "files": int(files),
+        "size": format_file_size(nbytes) if nbytes else "—",
+        "groups": groups,
+        "counts": counts,
+    }
+
+
 def build_compose_panel(
     *,
     temp_dir: Path | None,
     live: dict | None,
     processes: list | None = None,
     rows: list | None = None,
+    types: list[str] | None = None,
 ) -> dict:
     """Structured compose block for the web Dashboard («Compose» panel)."""
     st = live if isinstance(live, dict) else {}
@@ -3652,6 +3693,9 @@ def build_compose_panel(
             }
             break
 
+    filemap = _compose_panel_filemap(
+        temp_dir=temp_dir, live=st, rows=rows, types=types
+    )
     active = phase in ("compose", "stall") or compose_alive
     if not active:
         return {
@@ -3673,6 +3717,7 @@ def build_compose_panel(
             "process": proc_info,
             "log_lines": [],
             "rows": [],
+            "filemap": filemap,
         }
 
     log_detail = parse_compose_log_detail(temp_dir, since=_compose_log_since(st))
@@ -3830,6 +3875,7 @@ def build_compose_panel(
         "process": proc_info,
         "log_lines": log_lines,
         "rows": rows_kv,
+        "filemap": filemap,
     }
 
 
