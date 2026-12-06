@@ -324,6 +324,14 @@ def render(dash: Any) -> None:
             compact=compact,
         )
     )
+    lines.extend(
+        d.format_problems_block(
+            dash.temp_dir,
+            term_cols=term_cols,
+            source=getattr(dash, "source", None),
+            compact=compact,
+        )
+    )
     block = "\n".join(lines)
     out = dash._tty
     if dash._alt_screen:

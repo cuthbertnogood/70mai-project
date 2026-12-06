@@ -108,6 +108,8 @@ Watchdog `./scripts/watch_publish_all_70mai.sh` — **legacy**; для Parking �
 
 **`scripts/autopilot.sh`** — оркестратор с веб-Dashboard на `127.0.0.1`: ждёт флешку и кнопку **Импорт** → import → compose → YouTube → idle. Управление: **Импорт** / **Перезапуск** / Stop / Skip / Repair / Quit. Автозапуска импорта нет.
 
+**Лог проблем:** `lib/problem_log.py` сканирует `publish_all.log` / `repair_log.jsonl` / `bad_clips.jsonl` / upload-diag / статус конвейеров → пишет `video/Output/.publish_tmp/problems.jsonl` + краткий анализ; веб и TTY показывают блок **«Проблемы / узкие места»** (отдельно от «Сбои»).
+
 **Новая флешка:** wipe старых merge/compose на хосте + сброс «Вся карта»; старт только по **Импорт**.
 
 **Перезапуск:** kill + wipe + сброс статуса; импорт снова только по **Импорт**.

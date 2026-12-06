@@ -66,7 +66,25 @@ _merge_needs_user = False
 
 
 class DiskSpaceReserveError(OSError):
-    """Raised before a copy would consume the configured SSD reserve."""
+    """Raised when free space cannot satisfy the configured SSD reserve."""
+
+
+# Copy∥merge: wait for merge to free staged bytes before aborting.
+DISK_RESERVE_WAIT_ATTEMPTS = 8
+DISK_RESERVE_WAIT_SEC = 15.0
+
+
+def _disk_reserve_required_bytes(
+    *,
+    copy_bytes: int,
+    min_free_gb: float,
+    pending_merge_bytes: int = 0,
+) -> int:
+    return (
+        int(min_free_gb * 1024**3)
+        + max(0, int(copy_bytes))
+        + max(0, int(pending_merge_bytes))
+    )
 
 
 def ensure_disk_reserve(
@@ -76,12 +94,14 @@ def ensure_disk_reserve(
     min_free_gb: float,
     pending_merge_bytes: int = 0,
 ) -> None:
+    """Immediate check — raise if reserve would be breached (no wait)."""
     if min_free_gb <= 0:
         return
     free_bytes = shutil.disk_usage(path).free
-    required_bytes = (
-        int(min_free_gb * 1024**3) + max(0, int(copy_bytes))
-        + max(0, int(pending_merge_bytes))
+    required_bytes = _disk_reserve_required_bytes(
+        copy_bytes=copy_bytes,
+        min_free_gb=min_free_gb,
+        pending_merge_bytes=pending_merge_bytes,
     )
     if free_bytes < required_bytes:
         raise DiskSpaceReserveError(
@@ -90,6 +110,68 @@ def ensure_disk_reserve(
             f"{copy_bytes / 1024**3:.2f} GB copy + "
             f"{pending_merge_bytes / 1024**3:.2f} GB merge headroom"
         )
+
+
+def wait_for_disk_reserve(
+    path: Path,
+    *,
+    copy_bytes: int,
+    min_free_gb: float,
+    pending_merge_bytes: int = 0,
+    max_attempts: int = DISK_RESERVE_WAIT_ATTEMPTS,
+    retry_sec: float = DISK_RESERVE_WAIT_SEC,
+    on_wait: Callable[[int, float, float], None] | None = None,
+) -> None:
+    """Like ensure_disk_reserve, but wait for merge/prune to free space first.
+
+    Copy∥merge overlap relies on this: staged clips are deleted after concat,
+    so a short wait usually recovers enough room to continue the algorithm.
+    """
+    if min_free_gb <= 0:
+        return
+    attempts = max(1, int(max_attempts))
+    delay = max(0.0, float(retry_sec))
+    required_bytes = _disk_reserve_required_bytes(
+        copy_bytes=copy_bytes,
+        min_free_gb=min_free_gb,
+        pending_merge_bytes=pending_merge_bytes,
+    )
+    free_bytes = 0
+    for attempt in range(1, attempts + 1):
+        free_bytes = shutil.disk_usage(path).free
+        if free_bytes >= required_bytes:
+            if attempt > 1:
+                log(
+                    f"  [copy] disk recovered: {free_bytes / 1024**3:.1f} GB free "
+                    f"(need {required_bytes / 1024**3:.1f} GB incl. "
+                    f"{min_free_gb:g} GB reserve)"
+                )
+            return
+        free_gb = free_bytes / 1024**3
+        need_gb = required_bytes / 1024**3
+        if attempt == 1:
+            log(
+                f"  [copy] disk low ({free_gb:.1f} GB < {need_gb:.1f} GB "
+                f"needed) — waiting for merge to free staged files"
+            )
+        if on_wait is not None:
+            try:
+                on_wait(attempt, free_gb, need_gb)
+            except Exception:
+                pass
+        if attempt < attempts and delay > 0:
+            log(
+                f"  [copy] disk wait {attempt}/{attempts}: "
+                f"{free_gb:.1f} GB free — retry in {int(delay)}s"
+            )
+            time.sleep(delay)
+    raise DiskSpaceReserveError(
+        f"disk reserve guard: {free_bytes / 1024**3:.1f} GB free; "
+        f"need {min_free_gb:g} GB reserve + "
+        f"{copy_bytes / 1024**3:.2f} GB copy + "
+        f"{pending_merge_bytes / 1024**3:.2f} GB merge headroom "
+        f"(after {attempts} wait(s))"
+    )
 
 
 def _is_enospc(exc: BaseException) -> bool:
@@ -1880,12 +1962,36 @@ def stage_clips_locally(
     force: bool = False,
     min_free_gb: float = 20.0,
     pending_merge_bytes: int = 0,
+    wait_disk: bool = True,
+    on_disk_wait: Callable[[int, float, float], None] | None = None,
 ) -> list[Path]:
-    """Copy chunk clips from SD to local stage_dir (sequential, one USB stream)."""
+    """Copy chunk clips from SD to local stage_dir (sequential, one USB stream).
+
+    When ``wait_disk`` is true (default), low free space waits for parallel
+    merge to delete staged clips instead of aborting the conveyor immediately.
+    """
     stage_dir.mkdir(parents=True, exist_ok=True)
     staged: list[Path] = []
     total = total_hint if total_hint is not None else len(chunk)
     probe = ffprobe or find_tool("ffprobe")
+
+    def _guard_disk(copy_bytes: int) -> None:
+        if wait_disk:
+            wait_for_disk_reserve(
+                stage_dir,
+                copy_bytes=copy_bytes,
+                min_free_gb=min_free_gb,
+                pending_merge_bytes=pending_merge_bytes,
+                on_wait=on_disk_wait,
+            )
+        else:
+            ensure_disk_reserve(
+                stage_dir,
+                copy_bytes=copy_bytes,
+                min_free_gb=min_free_gb,
+                pending_merge_bytes=pending_merge_bytes,
+            )
+
     for i, clip in enumerate(chunk):
         idx = index_offset + i + 1
         dest = stage_dir / clip.path.name
@@ -1927,12 +2033,7 @@ def stage_clips_locally(
         remaining_batch_bytes = sum(
             max(0, item.path.stat().st_size) for item in chunk[i:]
         )
-        ensure_disk_reserve(
-            stage_dir,
-            copy_bytes=remaining_batch_bytes,
-            min_free_gb=min_free_gb,
-            pending_merge_bytes=pending_merge_bytes,
-        )
+        _guard_disk(remaining_batch_bytes)
         copied_ok = False
         last_err = ""
         for attempt in range(1, 4):
@@ -1952,10 +2053,13 @@ def stage_clips_locally(
                 last_err = str(exc)
                 partial.unlink(missing_ok=True)
                 if _is_enospc(exc):
-                    # Mid-file ENOSPC: stop the copy conveyor (no blind retries).
-                    raise DiskSpaceReserveError(
-                        f"disk full during copy of {clip.path.name}: {exc}"
-                    ) from exc
+                    # Mid-file ENOSPC: wait for merge to free space, then retry.
+                    log(
+                        f"  [copy] ENOSPC on {clip.path.name} — "
+                        "waiting for free space, then retry"
+                    )
+                    _guard_disk(remaining_batch_bytes)
+                    continue
                 time.sleep(0.5 * attempt)
                 continue
             log(
@@ -3168,7 +3272,6 @@ def _run_copy_merge_pipeline(
     statuses: list[str] = []
     staged_inflight = 0
     inflight_lock = threading.Lock()
-    disk_reserve_hit = threading.Event()
 
     def _merge_kwargs(live: dict) -> dict:
         return {
@@ -3184,19 +3287,6 @@ def _run_copy_merge_pipeline(
     def copy_worker() -> None:
         nonlocal staged_inflight
         for job_i, (session_idx, chunk, out_path) in enumerate(merge_jobs, start=1):
-            if disk_reserve_hit.is_set():
-                # Do not silently drop the rest of the queue — mark failed.
-                ready.put(
-                    (
-                        "copy_fail",
-                        session_idx,
-                        chunk,
-                        out_path,
-                        None,
-                        "disk reserve exhausted (earlier copy)",
-                    )
-                )
-                continue
             log_config_if_changed(log)
             live = import_settings()
             expected = sum(c.duration or 0.0 for c in chunk)
@@ -3293,6 +3383,25 @@ def _run_copy_merge_pipeline(
                     session_start=sess_start,
                 )
 
+            def _on_disk_wait(
+                attempt: int, free_gb: float, need_gb: float, _out=out_path.name
+            ) -> None:
+                if merge_reporter is None:
+                    return
+                # Keep status fresh while copy sleeps for merge to free SSD.
+                merge_reporter.update_copy(
+                    active=True,
+                    file=_out,
+                    chunk=chunk_label,
+                    detail=(
+                        f"disk wait {attempt}: {free_gb:.1f}/{need_gb:.1f} GB "
+                        "(merge freeing stage)"
+                    ),
+                    stage_ahead=ahead_label,
+                    record_type=rec_type,
+                    session_start=sess_start,
+                )
+
             t0 = time.monotonic()
             try:
                 batch = max(1, int(live.get("stage_batch_clips") or len(chunk) or 1))
@@ -3308,7 +3417,10 @@ def _run_copy_merge_pipeline(
                             on_clip=_on_clip,
                             ffprobe=ffprobe,
                             min_free_gb=min_free_gb,
-                            pending_merge_bytes=chunk_bytes * (merge_workers + 1),
+                            # One merge output for this job; stage_ahead caps
+                            # concurrent staged chunks via ahead_sem.
+                            pending_merge_bytes=chunk_bytes,
+                            on_disk_wait=_on_disk_wait,
                         )
                     )
                 elapsed = time.monotonic() - t0
@@ -3330,8 +3442,6 @@ def _run_copy_merge_pipeline(
                 ready.put(("ready", session_idx, chunk, out_path, stage_dir, staged))
             except OSError as exc:
                 log(f"  [copy] FAIL  {out_path.name}: {exc}")
-                if isinstance(exc, DiskSpaceReserveError):
-                    disk_reserve_hit.set()
                 if merge_reporter is not None:
                     merge_reporter.update_copy(
                         active=False,
@@ -3654,19 +3764,28 @@ def export_event_clip(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        ensure_disk_reserve(
+        size = clip.path.stat().st_size
+        wait_for_disk_reserve(
             output_path.parent,
-            copy_bytes=clip.path.stat().st_size,
+            copy_bytes=size,
             min_free_gb=min_free_gb,
         )
         try:
             shutil.copy2(clip.path, output_path)
         except OSError as exc:
             if _is_enospc(exc):
-                raise DiskSpaceReserveError(
-                    f"disk full during copy of {clip.path.name}: {exc}"
-                ) from exc
-            raise
+                log(
+                    f"  ENOSPC on {clip.path.name} — "
+                    "waiting for free space, then retry"
+                )
+                wait_for_disk_reserve(
+                    output_path.parent,
+                    copy_bytes=size,
+                    min_free_gb=min_free_gb,
+                )
+                shutil.copy2(clip.path, output_path)
+            else:
+                raise
     except OSError as exc:
         log(f"  ERROR: {exc}")
         if progress:

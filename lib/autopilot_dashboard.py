@@ -1889,6 +1889,47 @@ def format_failures_block(
     return out
 
 
+def format_problems_block(
+    temp_dir: Path,
+    *,
+    term_cols: int,
+    limit: int = 6,
+    source: Path | None = None,
+    compact: bool = False,
+) -> list[str]:
+    """Footer lines: «Проблемы / узкие места» from problems.jsonl."""
+    if compact:
+        limit = min(limit, 3)
+    try:
+        from problem_log import collect_problem_payload
+
+        payload = collect_problem_payload(temp_dir, source=source, limit=limit)
+    except Exception:
+        return []
+    lines = list(payload.get("lines") or [])
+    analysis = payload.get("analysis") or {}
+    if compact and not lines and not analysis.get("total"):
+        return []
+    header = "── Проблемы / узкие места ──"
+    total = int(analysis.get("total") or 0)
+    if total:
+        header += f"  всего {total}"
+    bottleneck = str(analysis.get("latest_bottleneck") or "").strip()
+    out: list[str] = []
+    out.extend(_wrap_line(header, term_cols))
+    if bottleneck:
+        out.extend(_wrap_line(f"→ {bottleneck}", term_cols))
+    if not lines:
+        out.extend(_wrap_line("нет записей в problems.jsonl", term_cols))
+        return out
+    for line in lines:
+        out.extend(_wrap_line(f"• {line}", term_cols))
+    rec = str(analysis.get("recommendation") or "").strip()
+    if rec and not compact:
+        out.extend(_wrap_line(f"↳ {rec}", term_cols))
+    return out
+
+
 _PART_DUR_CACHE: dict[str, tuple[float, float, float]] = {}  # path -> (mtime, size, dur)
 
 

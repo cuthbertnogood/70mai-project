@@ -754,6 +754,28 @@ def build_status_payload(
     except Exception:
         pass
 
+    problems_payload: dict[str, Any] = {
+        "lines": [],
+        "entries": [],
+        "analysis": {
+            "total": 0,
+            "counts": {},
+            "top_codes": [],
+            "top_kind": "",
+            "latest_bottleneck": "",
+            "latest_error": "",
+            "recommendation": "",
+        },
+    }
+    try:
+        from problem_log import collect_problem_payload
+
+        problems_payload = collect_problem_payload(
+            temp_dir, source=source or sd
+        )
+    except Exception:
+        pass
+
     sd_card = {"present": False, "trips": []}
     try:
         from autopilot_sd_table import build_sd_card_payload
@@ -869,6 +891,9 @@ def build_status_payload(
         "live_log": live_log,
         "live_log_age_sec": live_log_age_sec,
         "failures": failures,
+        "problems": problems_payload.get("lines") or [],
+        "problem_entries": problems_payload.get("entries") or [],
+        "problem_analysis": problems_payload.get("analysis") or {},
         "processes": proc_payload,
         "pending_control": peek_control(temp_dir),
     }
@@ -1065,6 +1090,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .phase-done { color: #58d68d; }
     .phase-stopped, .phase-error { color: #ec7063; }
     .failures { margin-top: .5rem; background: #1a2332; border-radius: 8px; padding: .75rem 1rem; font-size: .82rem; color: #f5b7b1; }
+    .problems-log { margin-top: .5rem; background: #1a2332; border-radius: 8px; padding: .75rem 1rem; font-size: .82rem; color: #f8c471; }
+    .problems-log .pa-meta { color: #8b9bb4; font-size: .75rem; margin: .35rem 0 .55rem; }
+    .problems-log .pa-rec { color: #e8d5a3; margin-top: .45rem; }
     .live-log { margin-top: 1rem; background: #1a2332; border-radius: 8px; padding: .75rem 1rem; font-size: .82rem; color: #a8d5a2; }
     a { color: #5dade2; }
     #msg { min-height: 1.2rem; color: #f8c471; margin-bottom: .5rem; }
@@ -1116,6 +1144,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   </table>
   <div class="live-log" id="live-log" hidden></div>
   <div class="failures" id="failures" hidden></div>
+  <div class="problems-log" id="problems-log" hidden></div>
     </div>
     <aside class="sd-panel">
       <h2>Флешка (SD)</h2>
@@ -1477,6 +1506,31 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         fail.innerHTML = '<strong>Сбои</strong><br>' + data.failures.map(esc).join('<br>');
       } else {
         fail.hidden = true;
+      }
+      const problemsEl = document.getElementById('problems-log');
+      const problemLines = data.problems || [];
+      const pa = data.problem_analysis || {};
+      if (problemLines.length || (pa.total && pa.total > 0)) {
+        problemsEl.hidden = false;
+        const counts = pa.counts || {};
+        const countBits = Object.keys(counts).map(k => k + '=' + counts[k]).join(' · ');
+        const metaBits = [];
+        if (pa.total) metaBits.push('всего ' + pa.total);
+        if (countBits) metaBits.push(countBits);
+        if (pa.latest_bottleneck) metaBits.push(pa.latest_bottleneck);
+        let html = '<strong>Проблемы / узкие места</strong>';
+        if (metaBits.length) {
+          html += '<div class="pa-meta">' + esc(metaBits.join(' · ')) + '</div>';
+        } else {
+          html += '<br>';
+        }
+        html += problemLines.map(esc).join('<br>');
+        if (pa.recommendation) {
+          html += '<div class="pa-rec">' + esc(pa.recommendation) + '</div>';
+        }
+        problemsEl.innerHTML = html;
+      } else {
+        problemsEl.hidden = true;
       }
       const sd = data.sd_card || {};
       const sdMeta = document.getElementById('sd-meta');
