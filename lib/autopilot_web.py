@@ -1293,6 +1293,7 @@ def build_status_payload(
         "disk": {
             "free_gb": round(free_disk_gb(Path(".")), 1),
             "min_free_gb": _live_min_free_gb(min_free_gb),
+            "max_pending_parts": _live_max_pending_parts(),
             "video_total_gb": _format_gb(usage_total),
             "merged_gb": _format_gb(usage_merged),
             "composed_gb": _format_gb(usage_composed),
@@ -1319,6 +1320,18 @@ def _live_min_free_gb(fallback: float) -> float:
     except Exception:
         pass
     return float(fallback)
+
+
+def _live_max_pending_parts(fallback: int = 3) -> int:
+    try:
+        from runtime_config import autopilot_settings
+
+        value = autopilot_settings(force=True).get("max_pending_parts")
+        if value is not None:
+            return max(1, int(value))
+    except Exception:
+        pass
+    return max(1, int(fallback))
 
 
 def _dashboard_html_bytes() -> bytes:
@@ -1686,6 +1699,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <span>GB</span>
       <button type="button" id="btn-min-free">OK</button>
     </label>
+    <label class="limit-ctl" title="Макс. незалитых part_NN.mp4 до паузы compose (import идёт; hot-reload)">Part
+      <input type="number" id="max-pending-parts" min="1" max="20" step="1" value="3" />
+      <button type="button" id="btn-max-pending">OK</button>
+    </label>
   </div>
   <div id="msg"></div>
   <section class="pipeline-panel current" id="pipeline-current-panel">
@@ -1791,6 +1808,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     document.getElementById('btn-min-free').onclick = applyMinFree;
     document.getElementById('min-free-gb').addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') applyMinFree();
+    });
+    function applyMaxPending() {
+      const el = document.getElementById('max-pending-parts');
+      const v = Number(el.value);
+      if (!Number.isFinite(v) || v < 1) { msg.textContent = 'Part: целое ≥1'; return; }
+      send('max_pending_parts', {max_pending_parts: Math.floor(v)});
+    }
+    document.getElementById('btn-max-pending').onclick = applyMaxPending;
+    document.getElementById('max-pending-parts').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') applyMaxPending();
     });
     function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
     const bmStatusLabels = {
@@ -2306,6 +2333,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         ['Trips', `${data.summary.trips_done}/${data.summary.trip_total}`],
         ['Диск свободно', `${data.disk.free_gb} GB`],
         ['Резерв', `${(data.disk && data.disk.min_free_gb != null) ? data.disk.min_free_gb : '—'} GB`],
+        ['Part queue', `${(data.disk && data.disk.max_pending_parts != null) ? data.disk.max_pending_parts : '—'}`],
         ['Деталь', live.detail || '—'],
         ['Диагностика', diagnostics.message || diagnostics.status || '—'],
         ['Последний этап', lastTrace ? `${lastTrace.stage} ${lastTrace.elapsed_sec || ''}s` : '—'],
@@ -2317,6 +2345,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       if (minFreeEl && document.activeElement !== minFreeEl &&
           data.disk && data.disk.min_free_gb != null) {
         minFreeEl.value = String(data.disk.min_free_gb);
+      }
+      const maxPendingEl = document.getElementById('max-pending-parts');
+      if (maxPendingEl && document.activeElement !== maxPendingEl &&
+          data.disk && data.disk.max_pending_parts != null) {
+        maxPendingEl.value = String(data.disk.max_pending_parts);
       }
       const tbody = document.getElementById('rows');
       tbody.innerHTML = (data.rows || []).map(r => {
@@ -2456,6 +2489,7 @@ class AutopilotWebServer:
         self._video_dir = video_dir
         self._types = types
         self._min_free_gb = min_free_gb
+        self._max_pending_parts = _live_max_pending_parts()
         self._on_control = on_control
         self._quit_event = quit_event
         self._manage_run_state = manage_run_state
@@ -2472,6 +2506,9 @@ class AutopilotWebServer:
 
     def set_min_free_gb(self, value: float) -> None:
         self._min_free_gb = float(value)
+
+    def set_max_pending_parts(self, value: int) -> None:
+        self._max_pending_parts = max(1, int(value))
 
     def start(self) -> None:
         outer = self

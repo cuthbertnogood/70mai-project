@@ -42,6 +42,7 @@ DEFAULTS: dict[str, Any] = {
         "import_merge_retry_max": 3,
         "import_merge_retry_delay_sec": 15.0,
         "min_free_gb": 10.0,
+        "max_pending_parts": 3,
         "profile": "youtube",
         "privacy": "unlisted",
         "prune_merged": "after-compose",

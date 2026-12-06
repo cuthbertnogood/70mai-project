@@ -6,7 +6,8 @@ For each pending chunk (~120 min of trips, or one Event/Parking mega-file):
   2. else copy only that window SD→SSD, then concat on SSD
   3. compose 2-cam ~2h MP4; delete 10-min merges (after-compose)
   4. upload queue (background ``--upload-only`` on ready ``part_NN.mp4``)
-  5. prep continues import → compose without waiting on YouTube; prefetch next chunk
+  5. prep continues import (even if upload queue is full) → compose waits for a
+     free part slot (``--max-pending-parts`` / ``max_pending_parts``); prefetch next
 
 Disable overlap / legacy sequential upload: ``--no-overlap``.
 Disable prefetch: ``--no-prefetch-import``. Run: ./scripts/publish_all_70mai.sh --wait
@@ -90,7 +91,7 @@ SD_POLL_SEC = 15
 PUBLISH_WAIT_SEC = 30
 PUBLISH_WAIT_MAX_SEC = 90
 # Prep pauses while this many composed parts wait for YouTube (disk cap).
-PENDING_PARTS_MAX = 2
+PENDING_PARTS_MAX = 3
 UPLOAD_QUEUE_POLL_SEC = 5.0
 PREP_QUEUE_PAUSE_SEC = 15.0
 _PUBLISH_CMD_RE = re.compile(r"(?:^|[\s/])publish_70mai\.py(?:\s|$)")
@@ -859,6 +860,31 @@ def list_upload_queue(
     return out
 
 
+def resolve_max_pending_parts(
+    fallback: int = PENDING_PARTS_MAX,
+    *,
+    cli_locked: bool | None = None,
+) -> int:
+    """Effective upload-queue depth (CLI lock or live ``70mai_runtime.json``)."""
+    locked = (
+        ("--max-pending-parts" in sys.argv)
+        if cli_locked is None
+        else bool(cli_locked)
+    )
+    limit = max(1, int(fallback))
+    if locked:
+        return limit
+    try:
+        from runtime_config import autopilot_settings
+
+        live = autopilot_settings(force=True).get("max_pending_parts")
+        if live is not None:
+            return max(1, int(live))
+    except Exception:
+        pass
+    return limit
+
+
 def wait_while_upload_queue_full(
     *,
     temp_dir: Path,
@@ -874,6 +900,7 @@ def wait_while_upload_queue_full(
     while True:
         if stop_event is not None and stop_event.is_set():
             return EXIT_USER_STOP
+        limit = resolve_max_pending_parts(max_pending_parts)
         state_by_type = {
             rt: store.load(resume=True, quiet=True) for rt, store in state_loaders.items()
         }
@@ -886,11 +913,11 @@ def wait_while_upload_queue_full(
             free = free_disk_gb(check_disk)
         except Exception:
             free = 0.0
-        if pending < max_pending_parts and (free >= min_free_gb or pending == 0):
+        if pending < limit and (free >= min_free_gb or pending == 0):
             return 0
         log(
             f"[prep] pause: {pending} part(s) queued for YouTube "
-            f"(max {max_pending_parts}) · disk free "
+            f"(max {limit}) · disk free "
             f"{free:.1f} GB (need {min_free_gb:g}) — waiting upload worker…"
         )
         time.sleep(PREP_QUEUE_PAUSE_SEC)
@@ -907,6 +934,7 @@ class UploadQueueWorker:
     run_upload: Callable[[str, int], int]
     log_path: Path
     dry_run: bool = False
+    max_pending_parts: int = PENDING_PARTS_MAX
     _thread: threading.Thread | None = field(default=None, repr=False)
     _prep_done: threading.Event = field(default_factory=threading.Event, repr=False)
     _stop: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -935,6 +963,9 @@ class UploadQueueWorker:
                     chunks_by_type=self.chunks_by_type,
                     state_by_type=state_by_type,
                     uploading=self.uploading,
+                    max_pending_parts=resolve_max_pending_parts(
+                        self.max_pending_parts
+                    ),
                 )
                 job = find_next_upload_job(
                     self.temp_dir,
@@ -1457,6 +1488,17 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--max-pending-parts",
+        type=int,
+        default=PENDING_PARTS_MAX,
+        metavar="N",
+        help=(
+            "Max unfinished part_NN.mp4 on disk before compose pauses "
+            f"(import/copy still runs; default: {PENDING_PARTS_MAX}; "
+            "hot-reloaded from 70mai_runtime.json unless set on CLI)"
+        ),
+    )
+    parser.add_argument(
         "--repair",
         choices=("auto", "diagnose", "off"),
         default="auto",
@@ -1487,6 +1529,12 @@ def main() -> int:
         live_free = autopilot_settings(force=True).get("min_free_gb")
         if live_free is not None:
             args.min_free_gb = float(live_free)
+    if "--max-pending-parts" not in sys.argv:
+        live_pending = autopilot_settings(force=True).get("max_pending_parts")
+        if live_pending is not None:
+            args.max_pending_parts = max(1, int(live_pending))
+    else:
+        args.max_pending_parts = max(1, int(args.max_pending_parts))
 
     from project_env import ensure_venv_python
 
@@ -1836,6 +1884,7 @@ def main() -> int:
                     run_upload=_run_upload_job,
                     log_path=args.log,
                     dry_run=args.dry_run,
+                    max_pending_parts=args.max_pending_parts,
                 )
                 upload_worker.start()
             else:
@@ -2026,18 +2075,6 @@ def main() -> int:
                                 continue
                             break
 
-                        if use_upload_queue:
-                            wp = wait_while_upload_queue_full(
-                                temp_dir=args.temp_dir,
-                                types=list(args.types),
-                                chunks_by_type=chunks_by_type,
-                                state_loaders=state_loaders,
-                                check_disk=Path("."),
-                                min_free_gb=args.min_free_gb,
-                            )
-                            if wp:
-                                return wp
-
                         force_import = bool(repair_now)
                         repair_store = None
                         if not args.skip_import and args.repair != "off":
@@ -2153,6 +2190,29 @@ def main() -> int:
                             live_free = autopilot_settings(force=True).get("min_free_gb")
                             if live_free is not None:
                                 args.min_free_gb = float(live_free)
+
+                        # Import/copy may run while upload queue is full; only compose
+                        # waits so we don't create another part_NN beyond the cap.
+                        if use_upload_queue:
+                            if "--max-pending-parts" not in sys.argv:
+                                live_pending = autopilot_settings(force=True).get(
+                                    "max_pending_parts"
+                                )
+                                if live_pending is not None:
+                                    args.max_pending_parts = max(
+                                        1, int(live_pending)
+                                    )
+                            wp = wait_while_upload_queue_full(
+                                temp_dir=args.temp_dir,
+                                types=list(args.types),
+                                chunks_by_type=chunks_by_type,
+                                state_loaders=state_loaders,
+                                check_disk=Path("."),
+                                min_free_gb=args.min_free_gb,
+                                max_pending_parts=args.max_pending_parts,
+                            )
+                            if wp:
+                                return wp
 
                         # 1) Compose (+ prune merges); upload queue runs in parallel.
                         ec = run_step(

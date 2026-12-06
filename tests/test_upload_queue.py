@@ -19,6 +19,7 @@ from publish_all_70mai import (  # noqa: E402
     find_next_upload_job,
     list_upload_queue,
     read_upload_queue_snapshot,
+    resolve_max_pending_parts,
     write_upload_queue_snapshot,
 )
 from publish_paths import compose_part_path  # noqa: E402
@@ -108,6 +109,11 @@ class UploadQueueTests(unittest.TestCase):
             self.assertEqual(snap["pending"], 1)
             self.assertEqual(snap["max_pending_parts"], PENDING_PARTS_MAX)
             self.assertEqual(snap["uploading"]["chunk_index"], 1)
+
+    def test_default_max_pending_parts_is_three(self) -> None:
+        self.assertEqual(PENDING_PARTS_MAX, 3)
+        self.assertEqual(resolve_max_pending_parts(PENDING_PARTS_MAX), 3)
+        self.assertEqual(resolve_max_pending_parts(1, cli_locked=True), 1)
 
 
 if __name__ == "__main__":

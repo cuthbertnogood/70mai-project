@@ -244,10 +244,11 @@ cd /Users/cuthbert/work/cursor/70mai_project
 | `--privacy` | `unlisted` | YouTube privacy: `unlisted` (default, комментарии OK) / `private` / `public` |
 | `--chunk-minutes` | `120` | Длина ролика (~мин) |
 | `--min-free-gb` | `10` | Резерв на SSD (также поле **Резерв GB** в веб-Dashboard, без рестарта). **import/copy** — ждёт, пока merge освободит stage; **compose** — wait/prune/retry. CLI `--min-free-gb` фиксирует значение до конца процесса |
+| `--max-pending-parts` | `3` | Макс. незалитых `part_NN.mp4` на диске (`70mai_runtime.json` / поле **Part** в Dashboard). **import/copy** следующего окна идёт сразу; **compose** ждёт свободный слот (+ `min_free_gb`). CLI фиксирует до конца процесса |
 | `--prune-merged` | `after-compose` | Удалять 10‑мин склейки: `after-compose` / `after-upload` / `off`. После полной заливки автопилот ещё раз чистит merges + `.merge_stage` + compose tmp |
 | `--repair` | `auto` | Чинить короткий Parking/Event merge: `auto` / `diagnose` / `off` |
 | `--skip-import` | off | Только compose+upload (merge уже на диске) |
-| `--no-overlap` | off | Последовательно compose → upload на каждый chunk (default: **отдельная очередь upload** — `publish_all` заливает готовые `part_NN.mp4` в фоне, prep готовит следующие; на диске ≤2 незалитых part, при нехватке места prep ждёт worker) |
+| `--no-overlap` | off | Последовательно compose → upload на каждый chunk (default: **отдельная очередь upload** — `publish_all` заливает готовые `part_NN.mp4` в фоне; import следующего окна ∥ upload; compose пауза при ≥`max_pending_parts` незалитых part или нехватке места) |
 | `--no-prefetch-import` | off | Не стартовать import следующего ролика параллельно upload/prep |
 | `--dry-run` | off | План без работы |
 | `--no-dashboard` | off | Без таблицы в том же терминале (удобно с `autopilot_dashboard.sh`) |

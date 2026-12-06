@@ -406,6 +406,30 @@ class AutopilotSupervisor:
                 except Exception:
                     pass
             return f"Резерв диска: {value:g} GB (с следующего шага import/compose)"
+        if action in ("max_pending_parts", "max-pending-parts"):
+            raw = data.get("max_pending_parts", data.get("value"))
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                return "Очередь part: укажите целое N"
+            if value < 1 or value > 20:
+                return "Очередь part: допустимо 1…20"
+            try:
+                from runtime_config import update_autopilot_setting
+
+                update_autopilot_setting("max_pending_parts", value)
+            except Exception as exc:
+                return f"Не удалось сохранить лимит part: {exc}"
+            server = getattr(self, "_web_server", None)
+            if server is not None:
+                try:
+                    server.set_max_pending_parts(value)
+                except Exception:
+                    pass
+            return (
+                f"Лимит незалитых part: {value} "
+                "(import идёт сразу; compose ждёт свободный слот)"
+            )
         return f"Неизвестная команда: {action}"
 
     def _wipe_downloaded_for_restart(self, *, source: Path | None) -> str:
