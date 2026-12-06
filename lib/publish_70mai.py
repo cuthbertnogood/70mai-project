@@ -24,6 +24,7 @@ from import_70mai import format_duration, log, parse_datetime
 from publish_paths import (
     compose_chunk_dir,
     compose_part_path,
+    compose_slice_path,
     compose_trip_path,
     resolve_compose_trip_path,
 )
@@ -367,6 +368,159 @@ def prune_legacy_compose_empties(temp_dir: Path) -> int:
             continue
         path.unlink(missing_ok=True)
         log(f"  Pruned empty legacy {path.relative_to(temp_dir)}")
+    return freed
+
+
+def prune_partial_files(video_dir: Path, temp_dir: Path) -> int:
+    freed = 0
+    for root in (video_dir, temp_dir):
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*.partial"):
+            if not path.is_file():
+                continue
+            try:
+                size = path.stat().st_size
+                path.unlink(missing_ok=True)
+                freed += size
+            except OSError:
+                continue
+    return freed
+
+
+def prune_merges_overlapping_window(
+    video_dir: Path,
+    record_type: str,
+    range_start: datetime,
+    range_end: datetime,
+) -> int:
+    """Delete merged files whose wall range overlaps ``[range_start, range_end]``."""
+    from compose_70mai import scan_merged_clips
+
+    lo = range_start - MERGED_PRUNE_MARGIN
+    hi = range_end + MERGED_PRUNE_MARGIN
+    freed = 0
+    count = 0
+    for camera in ("Front", "Back"):
+        for clip in scan_merged_clips(
+            video_dir, camera, record_type=record_type, probe=False
+        ):
+            if clip.end <= lo or clip.start >= hi:
+                continue
+            try:
+                size = clip.path.stat().st_size
+                clip.path.unlink()
+            except OSError:
+                continue
+            try:
+                from clip_timeline import manifest_path_for
+
+                manifest_path_for(clip.path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            freed += size
+            count += 1
+    if freed:
+        log(
+            f"  [preflight] pruned {count} merge(s) in window: "
+            f"freed {format_file_size(freed)}"
+        )
+    return freed
+
+
+def prune_compose_workspace(
+    temp_dir: Path,
+    record_type: str,
+    *,
+    keep_part_indices: set[int] | None = None,
+    chunk_index: int | None = None,
+) -> int:
+    """Remove slice/trip tmp under typed dirs; keep pending ``part_NN``."""
+    from publish_paths import compose_chunk_dir, compose_part_path
+
+    keep_part_indices = keep_part_indices or set()
+    freed = 0
+    root = temp_dir / record_type
+    if not root.is_dir():
+        return 0
+    for path in sorted(root.rglob("*.mp4")):
+        if not path.is_file():
+            continue
+        name = path.name
+        if name.startswith("part_") and name.endswith(".mp4"):
+            try:
+                idx = int(name[5:7])
+            except ValueError:
+                idx = -1
+            if idx in keep_part_indices:
+                continue
+            if chunk_index is not None and idx == chunk_index:
+                continue
+        try:
+            size = path.stat().st_size
+            path.unlink(missing_ok=True)
+            freed += size
+        except OSError:
+            continue
+    if chunk_index is not None:
+        chunk_dir = compose_chunk_dir(temp_dir, record_type, chunk_index)
+        if chunk_dir.is_dir():
+            part_keep = compose_part_path(temp_dir, record_type, chunk_index)
+            for path in list(chunk_dir.glob("*.mp4")):
+                if path.resolve() == part_keep.resolve():
+                    continue
+                try:
+                    size = path.stat().st_size
+                    path.unlink(missing_ok=True)
+                    freed += size
+                except OSError:
+                    pass
+    return freed
+
+
+def preflight_free_disk(
+    video_dir: Path,
+    temp_dir: Path,
+    *,
+    record_type: str,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    chunk_index: int | None = None,
+    keep_part_indices: set[int] | None = None,
+    state: dict | None = None,
+) -> int:
+    """Maximize SSD before a long disk-sliced chunk (SD + publish state untouched)."""
+    keep: set[int] = set(keep_part_indices or ())
+    if state is not None:
+        for part in state.get("parts") or []:
+            if part.get("record_type") != record_type or not part.get("uploaded"):
+                continue
+            try:
+                keep.add(int(part.get("index") or 0))
+            except (TypeError, ValueError):
+                pass
+
+    freed = 0
+    partial = prune_partial_files(video_dir, temp_dir)
+    if partial:
+        log(f"  [preflight] removed partials: {format_file_size(partial)}")
+    freed += partial
+    freed += prune_merge_stages(video_dir, record_type)
+    if window_start is not None and window_end is not None:
+        freed += prune_merges_overlapping_window(
+            video_dir, record_type, window_start, window_end
+        )
+    freed += prune_compose_workspace(
+        temp_dir,
+        record_type,
+        keep_part_indices=keep,
+        chunk_index=chunk_index,
+    )
+    freed += prune_legacy_compose_empties(temp_dir)
+    if freed:
+        log(f"  [preflight] total freed {format_file_size(freed)}")
+    else:
+        log("  [preflight] nothing to delete")
     return freed
 
 
@@ -1379,6 +1533,95 @@ def publish_chunk(
     return output
 
 
+def compose_disk_slice(
+    chunk: ChunkPlan,
+    trip: Trip,
+    sl,
+    *,
+    video_dir: Path,
+    temp_dir: Path,
+    profile_args: dict,
+    audio_source: str,
+    telemetry: bool = False,
+    gps_dir: Path | None = None,
+    telemetry_map_size: int = 280,
+    dry_run: bool,
+    repair: str = "auto",
+) -> Path:
+    """Compose one wall-clock slice (merges for slice window must already be on SSD)."""
+    slice_path = compose_slice_path(
+        temp_dir, chunk.record_type, chunk.index, sl.index
+    )
+    log(f"  [slice] compose {sl.label}")
+    if dry_run:
+        return slice_path
+    slice_trip = Trip(
+        record_type=trip.record_type,
+        index=trip.index,
+        start=sl.start,
+        end=sl.end,
+        clip_count=trip.clip_count,
+        duration_sec=sl.duration_sec,
+    )
+    compose_dur = _compose_duration_for_trip(
+        video_dir, chunk.record_type, slice_trip, repair=repair
+    )
+    if trip_part_complete(
+        slice_path,
+        compose_dur,
+        video_dir=video_dir,
+        record_type=chunk.record_type,
+        trip_start=sl.start,
+    ):
+        log(
+            f"  [slice] skip (exists, "
+            f"{format_duration(probe_duration(slice_path))})"
+        )
+        return slice_path
+    run_compose_2cam(
+        video_dir,
+        slice_path,
+        wall_start=sl.start,
+        duration=compose_dur,
+        wall_end=sl.end,
+        audio_source=audio_source,
+        telemetry=telemetry,
+        gps_dir=gps_dir,
+        telemetry_map_size=telemetry_map_size,
+        record_type=chunk.record_type,
+        dry_run=False,
+        **profile_args,
+    )
+    return slice_path
+
+
+def finalize_disk_slices(
+    chunk: ChunkPlan,
+    *,
+    temp_dir: Path,
+    ffmpeg: str,
+    dry_run: bool,
+) -> Path:
+    """Concat ``slice_*.mp4`` → ``part_NN.mp4`` and remove slice files."""
+    chunk_dir = compose_chunk_dir(temp_dir, chunk.record_type, chunk.index)
+    slice_paths = sorted(chunk_dir.glob("slice_*.mp4"))
+    if not slice_paths:
+        raise FileNotFoundError(f"No slice_*.mp4 under {chunk_dir}")
+    output = compose_part_path(temp_dir, chunk.record_type, chunk.index)
+    if dry_run:
+        log(
+            f"  [slice] would concat {len(slice_paths)} slice(s) -> {output.name}"
+        )
+        return output
+    log(f"  [slice] concat {len(slice_paths)} slice(s) -> {output.name}")
+    concat_videos(slice_paths, output, ffmpeg=ffmpeg)
+    for path in slice_paths:
+        path.unlink(missing_ok=True)
+    plan = chunk_dir / "disk_slice_plan.json"
+    plan.unlink(missing_ok=True)
+    return output
+
+
 def sync_card_youtube_inventory(
     publish_state: dict,
     state_store: StateStore,
@@ -1973,6 +2216,17 @@ def main() -> None:
         help="On upload failure, log and continue to next trip",
     )
     parser.add_argument(
+        "--disk-slice",
+        type=int,
+        metavar="N",
+        help="Compose-only: encode disk slice N (see disk_slice_plan.json)",
+    )
+    parser.add_argument(
+        "--disk-slice-finalize",
+        action="store_true",
+        help="Compose-only: concat slice_*.mp4 into part_NN.mp4",
+    )
+    parser.add_argument(
         "--upload-chunk-mb",
         type=int,
         default=None,
@@ -2350,6 +2604,45 @@ def main() -> None:
                     f"  Upload-only: {output.name} "
                     f"({format_file_size(output.stat().st_size)})"
                 )
+            elif args.disk_slice_finalize:
+                output = finalize_disk_slices(
+                    chunk,
+                    temp_dir=args.temp_dir,
+                    ffmpeg=ffmpeg or "ffmpeg",
+                    dry_run=args.dry_run,
+                )
+            elif args.disk_slice is not None:
+                from trip_slices import load_slice_plan, slice_plan_path
+
+                plan_path = slice_plan_path(
+                    args.temp_dir, record_type, chunk.index
+                )
+                trip_index, slices = load_slice_plan(plan_path)
+                match = [s for s in slices if s.index == args.disk_slice]
+                if not match:
+                    raise SystemExit(
+                        f"disk slice {args.disk_slice} not in {plan_path}"
+                    )
+                sl = match[0]
+                if trip_index < 1 or trip_index > len(chunk.trips):
+                    raise SystemExit(
+                        f"invalid trip_index {trip_index} in {plan_path}"
+                    )
+                trip = chunk.trips[trip_index - 1]
+                output = compose_disk_slice(
+                    chunk,
+                    trip,
+                    sl,
+                    video_dir=args.video_dir,
+                    temp_dir=args.temp_dir,
+                    profile_args=profile_args,
+                    audio_source=args.audio,
+                    telemetry=args.telemetry,
+                    gps_dir=args.gps_dir or args.source,
+                    telemetry_map_size=args.telemetry_map_size,
+                    dry_run=args.dry_run,
+                    repair=args.repair,
+                )
             else:
                 output = publish_chunk(
                     chunk,
@@ -2371,11 +2664,17 @@ def main() -> None:
                 continue
 
             if args.prune_merged == "after-compose" and not args.upload_only:
-                prune_merged_for_trip(
-                    args.video_dir, record_type, chunk.start, chunk.end
-                )
+                if args.disk_slice is not None and not args.disk_slice_finalize:
+                    pass
+                else:
+                    prune_merged_for_trip(
+                        args.video_dir, record_type, chunk.start, chunk.end
+                    )
 
             if args.compose_only:
+                if args.disk_slice is not None and not args.disk_slice_finalize:
+                    log(f"  Compose-only slice: {output}")
+                    continue
                 log(f"  Compose-only: {output}")
                 if chunk_uploaded(state, record_type, chunk.index, chunk=chunk):
                     # Local rebuild for verification — do not reset the

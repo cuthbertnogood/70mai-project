@@ -1246,6 +1246,164 @@ def chunk_merges_ready(
     return True
 
 
+def _window_merges_ready(
+    video_dir: Path,
+    chunk,
+    *,
+    start: datetime,
+    end: datetime,
+    duration_sec: float,
+) -> bool:
+    from plan_estimate import ChunkPlan, Trip
+
+    trip = Trip(
+        record_type=chunk.record_type,
+        index=1,
+        start=start,
+        end=end,
+        clip_count=0,
+        duration_sec=duration_sec,
+    )
+    mini = ChunkPlan(chunk.record_type, chunk.index, (trip,))
+    return chunk_merges_ready(video_dir, mini)
+
+
+def run_disk_slice_chunk_pipeline(
+    chunk,
+    *,
+    python: str,
+    source: Path,
+    record_type: str,
+    video_dir: Path,
+    temp_dir: Path,
+    session_gap: float,
+    state_on_sd: bool,
+    log_path: Path,
+    dry_run: bool,
+    repair: str,
+    control: bool,
+    min_free_gb: float,
+    publish_state: dict | None,
+    build_publish_cmd: Callable[..., list[str]],
+    run_step_fn: Callable[..., int],
+) -> int:
+    """Import → compose → prune per wall-clock slice; finalize one part_NN."""
+    from import_70mai import DiskSpaceReserveError, wait_for_disk_reserve
+    from publish_70mai import (
+        free_disk_gb,
+        preflight_free_disk,
+        prune_merge_stages,
+        prune_merged_for_trip,
+    )
+    from trip_slices import (
+        SOURCE_GB_PER_MIN_2CAM,
+        import_window_for_slice,
+        log_slice_plan,
+        min_free_gb_for_shortest_slice,
+        plan_disk_slices,
+        save_slice_plan,
+    )
+
+    if len(chunk.trips) != 1:
+        log("  [slice] internal error: expected exactly one trip in chunk")
+        return 1
+    trip = chunk.trips[0]
+    free_gb = free_disk_gb(video_dir)
+    need = min_free_gb_for_shortest_slice(min_free_gb)
+    if free_gb < need:
+        log(
+            f"  [slice] insufficient disk: {free_gb:.1f} GB free, "
+            f"need ≥{need:.1f} GB for one {20:.0f}-min slice "
+            f"(reserve {min_free_gb:g} GB) — free Docker/cache or use larger disk"
+        )
+        return 1
+
+    preflight_free_disk(
+        video_dir,
+        temp_dir,
+        record_type=record_type,
+        window_start=chunk.start,
+        window_end=chunk.end,
+        chunk_index=chunk.index,
+        state=publish_state,
+    )
+    slices = plan_disk_slices(trip, free_gb=free_gb, min_free_gb=min_free_gb)
+    save_slice_plan(temp_dir, record_type, chunk.index, trip_index=1, slices=slices)
+    log_slice_plan(slices, free_gb=free_gb, min_free_gb=min_free_gb)
+
+    for sl in slices:
+        pending_bytes = int(sl.duration_sec / 60.0 * SOURCE_GB_PER_MIN_2CAM * 1_000_000_000)
+        try:
+            wait_for_disk_reserve(
+                video_dir,
+                copy_bytes=pending_bytes,
+                min_free_gb=min_free_gb,
+                pending_merge_bytes=pending_bytes // 2,
+            )
+        except DiskSpaceReserveError as exc:
+            log(f"  [slice] {exc}")
+            return 1
+
+        iw = import_window_for_slice(chunk, trip, sl)
+        if not _window_merges_ready(
+            video_dir,
+            chunk,
+            start=sl.start,
+            end=sl.end,
+            duration_sec=sl.duration_sec,
+        ):
+            ec = run_import_with_retries(
+                iw,
+                python=python,
+                source=source,
+                record_type=record_type,
+                video_dir=video_dir,
+                session_gap=session_gap,
+                state_on_sd=state_on_sd,
+                temp_dir=temp_dir,
+                log_path=log_path,
+                dry_run=dry_run,
+                repair=repair,
+                force_import=True,
+                repair_store=None,
+                control=control,
+                min_free_gb=min_free_gb,
+            )
+            if ec != 0:
+                return ec
+
+        ec = run_step_fn(
+            build_publish_cmd(
+                record_type, int(chunk.index), "--compose-only", "--disk-slice", str(sl.index)
+            ),
+            log_path=log_path,
+            dry_run=dry_run,
+            control=control,
+            temp_dir=temp_dir,
+            record_type=record_type,
+            chunk_index=chunk.index,
+        )
+        if ec != 0:
+            return ec
+        if not dry_run:
+            prune_merged_for_trip(
+                video_dir, record_type, sl.start, sl.end
+            )
+            prune_merge_stages(video_dir, record_type)
+
+    return run_step_fn(
+        build_publish_cmd(
+            record_type, int(chunk.index), "--compose-only", "--disk-slice-finalize"
+        ),
+        log_path=log_path,
+        dry_run=dry_run,
+        control=control,
+        temp_dir=temp_dir,
+        record_type=record_type,
+        chunk_index=chunk.index,
+    )
+
+
 def pending_trips(
     source: Path,
     types: list[str],
@@ -1984,6 +2142,7 @@ def main() -> int:
 
                     repair_now = False
                     while True:
+                        disk_slice_mode = False
                         if args.control:
                             ctrl_ec, repair_now_ctrl = handle_chunk_control(
                                 args.temp_dir,
@@ -2112,6 +2271,83 @@ def main() -> int:
                                     "(composed file still pending YouTube)"
                                 )
                                 continue
+                            break
+
+                        from publish_70mai import free_disk_gb
+                        from trip_slices import chunk_needs_disk_slices
+
+                        _slice_free = free_disk_gb(args.video_dir)
+                        disk_slice_mode = (
+                            not args.skip_import
+                            and not args.dry_run
+                            and not repair_now
+                            and chunk_needs_disk_slices(
+                                chunk,
+                                free_gb=_slice_free,
+                                min_free_gb=args.min_free_gb,
+                            )
+                        )
+                        if disk_slice_mode:
+                            _slice_state = type_store.load(resume=True, quiet=True)
+                            ec = run_disk_slice_chunk_pipeline(
+                                chunk,
+                                python=python,
+                                source=source,
+                                record_type=record_type,
+                                video_dir=args.video_dir,
+                                temp_dir=args.temp_dir,
+                                session_gap=args.session_gap,
+                                state_on_sd=state_on_sd,
+                                log_path=args.log,
+                                dry_run=args.dry_run,
+                                repair=args.repair,
+                                control=args.control,
+                                min_free_gb=args.min_free_gb,
+                                publish_state=_slice_state,
+                                build_publish_cmd=_build_publish_cmd,
+                                run_step_fn=run_step,
+                            )
+                            if ec in (EXIT_USER_STOP, EXIT_SKIP_CHUNK):
+                                if ec == EXIT_USER_STOP:
+                                    return EXIT_USER_STOP
+                                break
+                            if ec == EXIT_REPAIR_RETRY:
+                                repair_now = True
+                                continue
+                            if ec != 0:
+                                failed = 1
+                                log(
+                                    f"  [slice] chunk {chunk.index} failed "
+                                    f"(exit {ec}) — see {args.log}"
+                                )
+                                break
+                            if use_upload_queue:
+                                part_path = compose_part_path(
+                                    args.temp_dir, record_type, int(chunk.index)
+                                )
+                                if _part_ready_for_upload(part_path):
+                                    log(
+                                        f"  [slice] {part_path.name} ready — "
+                                        "queued for YouTube"
+                                    )
+                                break
+                            ec = run_step(
+                                _build_publish_cmd(
+                                    record_type, int(chunk.index), "--upload-only"
+                                ),
+                                log_path=args.log,
+                                dry_run=args.dry_run,
+                                control=args.control,
+                                temp_dir=args.temp_dir,
+                                record_type=record_type,
+                                chunk_index=chunk.index,
+                            )
+                            if ec == EXIT_USER_STOP:
+                                return EXIT_USER_STOP
+                            if ec == EXIT_SKIP_CHUNK:
+                                break
+                            if ec != 0:
+                                failed = 1
                             break
 
                         force_import = bool(repair_now)
@@ -2286,7 +2522,8 @@ def main() -> int:
 
                         # 2) Prefetch next window's copy/merge (∥ upload queue).
                         if (
-                            not args.no_prefetch_import
+                            not disk_slice_mode
+                            and not args.no_prefetch_import
                             and not args.skip_import
                             and not args.dry_run
                         ):

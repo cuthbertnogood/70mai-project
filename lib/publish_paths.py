@@ -22,6 +22,17 @@ def compose_trip_path(
     )
 
 
+def compose_slice_path(
+    temp_dir: Path,
+    record_type: str,
+    chunk_index: int,
+    slice_index: int,
+) -> Path:
+    return compose_chunk_dir(temp_dir, record_type, chunk_index) / (
+        f"slice_{slice_index:02d}.mp4"
+    )
+
+
 def legacy_compose_chunk_dir(temp_dir: Path, chunk_index: int) -> Path:
     return temp_dir / f"chunk_{chunk_index:02d}"
 
