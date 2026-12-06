@@ -136,6 +136,64 @@ class UploadPanelTests(unittest.TestCase):
             self.assertEqual(yt_blocks[0]["work"], "uploading")
             self.assertEqual(fm["outputs"]["groups"][0]["camera"], "YouTube")
 
+    def test_upload_panel_during_prefetch_import(self) -> None:
+        """Prefetch import owns status.json; upload-only publish still active."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".publish_tmp"
+            root.mkdir()
+            (root / "Normal").mkdir()
+            (root / "Normal" / "part_01.mp4").write_bytes(b"z" * 8192)
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            (root / "publish_all.log").write_text(
+                f"{now}   Upload part_01.mp4: [██████████░░░░] "
+                f"696.00 MB/2.26 GB (30%) | 2.8 MB/s | 4m 09s elapsed | ETA 9m 40s\n"
+                f"{now} [prefetch] import chunk 2 [Normal] ∥ upload chunk 1\n",
+                encoding="utf-8",
+            )
+            live = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "phase": "import",
+                "record_type": "Normal",
+                "chunk_index": 0,
+                "trip_index": 0,
+                "percent": 20.0,
+                "detail": "2/10",
+            }
+            cmd = (
+                "python lib/publish_70mai.py --types Normal --chunk 1 "
+                "--resume-upload --upload-only"
+            )
+            procs = [
+                PipelineProc(99, 300, "publish", "publish_70mai.py", command=cmd),
+                PipelineProc(100, 60, "import", "import_70mai.py"),
+            ]
+            panel = build_upload_panel(
+                temp_dir=root,
+                live=live,
+                processes=procs,
+                rows=[
+                    {
+                        "record_type": "Normal",
+                        "chunk_index": 1,
+                        "chunk_display_index": 1,
+                        "chunk_total": 3,
+                        "status": "upload",
+                        "trip_index": 1,
+                    }
+                ],
+                types=["Normal"],
+            )
+            self.assertTrue(panel["active"])
+            self.assertAlmostEqual(panel["percent"], 30.0)  # not import 20%
+            self.assertEqual(panel["speed"], "2.8 MB/s")
+            self.assertIn("part_01", panel["title"])
+            self.assertIn("Normal", panel["title"])
+            self.assertEqual(panel["file"], "part_01.mp4")
+            fm = panel["filemap"]
+            self.assertEqual(fm["sources"]["files"], 1)
+            self.assertEqual(fm["sources"]["groups"][0]["blocks"][0]["n"], "part_01.mp4")
+            self.assertEqual(fm["sources"]["current"], ["part_01.mp4"])
+
     def test_build_upload_panel_idle(self) -> None:
         panel = build_upload_panel(
             temp_dir=None,
