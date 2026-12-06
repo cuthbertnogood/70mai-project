@@ -4249,10 +4249,10 @@ def parse_upload_meta_from_log(temp_dir: Path | None) -> dict[str, str]:
                     meta["avg_speed"] = f"{float(avg):.1f} MB/s avg"
                 break
     try:
-        from runtime_config import get_runtime
+        from runtime_config import get_runtime_config
 
         privacy = str(
-            (get_runtime().get("autopilot") or {}).get("privacy") or ""
+            (get_runtime_config().get("autopilot") or {}).get("privacy") or ""
         ).strip()
         if privacy:
             meta.setdefault("privacy", privacy)
