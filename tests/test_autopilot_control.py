@@ -63,6 +63,11 @@ class AutopilotControlTests(unittest.TestCase):
         ac.write_command(self.temp_dir, "profile")
         self.assertEqual(ac.peek_control(self.temp_dir).get("command"), "profile")
 
+    def test_start_command_is_valid(self) -> None:
+        ac.write_command(self.temp_dir, "start")
+        self.assertEqual(ac.peek_control(self.temp_dir).get("command"), "start")
+        self.assertIn("start", ac.VALID_COMMANDS)
+
     def test_handle_chunk_control_stop(self) -> None:
         ac.write_command(self.temp_dir, "stop")
         ec, repair = ac.handle_chunk_control(

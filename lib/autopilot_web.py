@@ -764,6 +764,22 @@ def build_status_payload(
     except Exception:
         pass
 
+    flash = {
+        "present": False,
+        "is_new": False,
+        "status": "нет",
+        "card_id": None,
+        "card_id_short": None,
+        "label": None,
+        "total_clips": 0,
+    }
+    try:
+        from card_identity import card_flash_status
+
+        flash = card_flash_status(source or sd, temp_dir=temp_dir)
+    except Exception:
+        pass
+
     procs = list_pipeline_processes(temp_dir=temp_dir)
     proc_payload = [
         {
@@ -833,6 +849,7 @@ def build_status_payload(
         "sd_present": sd is not None,
         "sd_path": str(sd) if sd else None,
         "sd_card": sd_card,
+        "flash": flash,
         "live": live,
         "pipeline": pipeline,
         "processing": processing,
@@ -1022,11 +1039,18 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .bar { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .5rem; }
     button { border: 0; border-radius: 6px; padding: .45rem .9rem; cursor: pointer; font-weight: 600; }
     button.stop { background: #c0392b; color: #fff; }
+    button.start { background: #1e8449; color: #fff; }
+    button.start.new { background: #148f77; box-shadow: 0 0 0 2px #58d68d; }
     button.skip { background: #d68910; color: #111; }
     button.repair { background: #2874a6; color: #fff; }
     button.profile { background: #8e44ad; color: #fff; }
     button.quit { background: #566573; color: #fff; }
     button:disabled { opacity: .45; cursor: not-allowed; }
+    .flash-badge { display: inline-block; margin-left: .5rem; padding: .15rem .55rem;
+      border-radius: 4px; font-size: .78rem; font-weight: 650; vertical-align: middle; }
+    .flash-badge.new { background: #148f77; color: #fff; }
+    .flash-badge.known { background: #2c3e50; color: #aeb6bf; }
+    .flash-badge.absent { background: #4a5768; color: #c0392b; }
     .cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: .75rem; margin-bottom: 1rem; }
     .card { background: #1a2332; border-radius: 8px; padding: .75rem 1rem; }
     .card .k { color: #8b9bb4; font-size: .8rem; }
@@ -1046,9 +1070,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <h1>Autopilot</h1>
+  <h1>Autopilot <span class="flash-badge absent" id="flash-badge">флешка: …</span></h1>
   <div class="sub" id="subtitle">Загрузка…</div>
   <div class="bar">
+    <button class="start" id="btn-start">Импорт</button>
     <button class="stop" id="btn-stop">Stop</button>
     <button class="skip" id="btn-skip">Skip chunk</button>
     <button class="repair" id="btn-repair">Repair</button>
@@ -1109,7 +1134,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <script>
     const msg = document.getElementById('msg');
     const phaseLabels = {
-      waiting_card: 'Ожидание SD-карты',
+      waiting_card: 'Ожидание флешки',
       running: 'Прогон',
       restarting: 'Рестарт после сбоя',
       done: 'Готово',
@@ -1127,6 +1152,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const j = await r.json();
       msg.textContent = j.message || (r.ok ? 'OK' : 'Ошибка');
     }
+    document.getElementById('btn-start').onclick = () => send('start');
     document.getElementById('btn-stop').onclick = () => send('stop');
     document.getElementById('btn-skip').onclick = () => send('skip');
     document.getElementById('btn-repair').onclick = () => send('repair');
@@ -1359,9 +1385,31 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         (phaseLabels[phase] || phase) + (run.message ? ' — ' + run.message : '');
       renderPipeline(data.pipeline);
       applyProcessingHighlights(data.processing);
+      const flash = data.flash || {};
+      const flashBadge = document.getElementById('flash-badge');
+      const startBtn = document.getElementById('btn-start');
+      if (!flash.present) {
+        flashBadge.className = 'flash-badge absent';
+        flashBadge.textContent = 'флешка: нет';
+      } else if (flash.is_new) {
+        flashBadge.className = 'flash-badge new';
+        flashBadge.textContent = 'флешка: новая' +
+          (flash.card_id_short ? ' (' + flash.card_id_short + ')' : '');
+      } else {
+        flashBadge.className = 'flash-badge known';
+        flashBadge.textContent = 'флешка: известная' +
+          (flash.label ? ' «' + flash.label + '»' : '') +
+          (flash.card_id_short ? ' (' + flash.card_id_short + ')' : '');
+      }
+      startBtn.className = flash.is_new ? 'start new' : 'start';
+      startBtn.textContent = flash.is_new ? 'Импорт (новая флешка)' : 'Импорт';
+
       const canQuit = ['waiting_card','done','stopped','error'].includes(phase);
       const canControl = ['running','restarting','waiting_card'].includes(phase);
+      const canStart = flash.present &&
+        ['done','stopped','error'].includes(phase);
       document.getElementById('btn-quit').disabled = !canQuit;
+      startBtn.disabled = !canStart;
       document.getElementById('btn-stop').disabled = !canControl || phase === 'waiting_card';
       document.getElementById('btn-skip').disabled = !canControl || phase === 'waiting_card';
       document.getElementById('btn-repair').disabled = !canControl || phase === 'waiting_card';
@@ -1373,7 +1421,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const lastTrace = trace.length ? trace[trace.length - 1] : null;
       const live = data.live || {};
       const cards = [
-        ['SD', data.sd_present ? (data.sd_path || 'да') : 'нет'],
+        ['Флешка', flash.present
+          ? ((flash.is_new ? 'новая' : 'известная') +
+             (flash.total_clips ? ` · ${flash.total_clips} клипов` : '') +
+             (data.sd_path ? ` · ${data.sd_path}` : ''))
+          : 'нет'],
         ['Фаза', live.phase || '—'],
         ['Ролики', `${data.summary.chunks_done}/${data.summary.chunk_total}`],
         ['Trips', `${data.summary.trips_done}/${data.summary.trip_total}`],

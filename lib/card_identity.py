@@ -114,6 +114,67 @@ def clip_signature_delta(old: dict | None, new: dict) -> dict[str, dict]:
     return changes
 
 
+def is_new_sd_card(
+    source: Path,
+    *,
+    temp_dir: Path | None = None,
+    card_id: str | None = None,
+) -> bool:
+    """True when this mount looks like a new/unknown card for the host."""
+    source = source.resolve()
+    cid = card_id if card_id is not None else read_card_id(source)
+    if not cid:
+        return True
+    previous = read_card_meta(source)
+    if not previous or previous.get("card_id") != cid:
+        return True
+    if temp_dir is not None:
+        from publish_state import read_host_session_card_id
+
+        host_id = read_host_session_card_id(temp_dir)
+        if host_id and host_id != cid:
+            return True
+    return False
+
+
+def card_flash_status(
+    source: Path | None,
+    *,
+    temp_dir: Path | None = None,
+) -> dict:
+    """Compact status for Dashboard: present / новая / известная."""
+    if source is None or not Path(source).is_dir():
+        return {
+            "present": False,
+            "is_new": False,
+            "status": "нет",
+            "card_id": None,
+            "card_id_short": None,
+            "label": None,
+            "total_clips": 0,
+        }
+    source = Path(source).resolve()
+    card_id = read_card_id(source)
+    label = read_card_label(source)
+    is_new = is_new_sd_card(source, temp_dir=temp_dir, card_id=card_id)
+    total_clips = 0
+    previous = read_card_meta(source)
+    if previous:
+        total_clips = int(
+            (previous.get("clip_signature") or {}).get("total_clips") or 0
+        )
+    short = f"{card_id[:8]}…" if card_id else None
+    return {
+        "present": True,
+        "is_new": is_new,
+        "status": "новая" if is_new else "известная",
+        "card_id": card_id,
+        "card_id_short": short,
+        "label": label,
+        "total_clips": total_clips,
+    }
+
+
 def describe_card_status(
     *,
     card_id: str | None,
@@ -248,13 +309,21 @@ def refresh_card_identity(
     card_id: str | None,
     *,
     local_dir: Path | None = None,
+    video_dir: Path | None = None,
+    types: list[str] | None = None,
 ) -> dict | None:
-    """Update /.70mai/card_meta.json and log new-card vs same-card+new-clips."""
+    """Update /.70mai/card_meta.json and log new-card vs same-card+new-clips.
+
+    On a new/unknown card: wipe host merge/compose leftovers and reset host cache.
+    """
     if not card_id:
         return None
     try:
         previous = read_card_meta(source)
         prev_id = previous.get("card_id") if previous else None
+        wipe_needed = is_new_sd_card(
+            source, temp_dir=local_dir, card_id=card_id
+        )
         if prev_id and prev_id != card_id:
             from publish_state import reset_portable_sd_state
 
@@ -263,6 +332,15 @@ def refresh_card_identity(
                 "clearing publish/import state from previous card"
             )
             reset_portable_sd_state(source, card_id, local_dir=local_dir)
+        elif wipe_needed and local_dir is not None:
+            from publish_state import clear_host_card_cache
+
+            clear_host_card_cache(local_dir, source, card_id=card_id)
+
+        if wipe_needed and video_dir is not None and local_dir is not None:
+            from publish_70mai import wipe_host_workdir
+
+            wipe_host_workdir(video_dir, local_dir, types=types)
 
         signature = collect_clip_signature(source)
         label = read_card_label(source)
@@ -288,6 +366,10 @@ def refresh_card_identity(
             json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
+        if local_dir is not None:
+            from publish_state import stamp_host_session
+
+            stamp_host_session(local_dir, card_id)
         return meta
     except OSError as exc:
         log(f"Warning: cannot update card identity on SD ({exc})")

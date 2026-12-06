@@ -45,6 +45,8 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertIn("rows", payload)
         self.assertIn("diagnostics", payload)
         self.assertIn("sd_card", payload)
+        self.assertIn("flash", payload)
+        self.assertIn(payload["flash"].get("status"), ("нет", "новая", "известная"))
         self.assertIn("pipeline", payload)
         self.assertIn("summary", payload["pipeline"])
         self.assertIn("current", payload["pipeline"])

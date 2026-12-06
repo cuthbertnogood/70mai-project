@@ -325,6 +325,34 @@ def prune_compose_type_dir(temp_dir: Path, record_type: str) -> int:
     return freed
 
 
+def wipe_host_workdir(
+    video_dir: Path,
+    temp_dir: Path,
+    types: list[str] | None = None,
+) -> int:
+    """Delete all host merge/compose leftovers before importing a new SD card.
+
+    Source clips on the card are never touched. Auth/OAuth files stay put.
+    """
+    from card_storage_stats import VIDEO_RECORD_TYPES
+
+    types = list(types or VIDEO_RECORD_TYPES)
+    freed = 0
+    for record_type in types:
+        freed += prune_all_merges_for_type(video_dir, record_type)
+        freed += prune_merge_stages(video_dir, record_type)
+        freed += prune_compose_type_dir(temp_dir, record_type)
+    freed += prune_legacy_compose_empties(temp_dir)
+    if freed:
+        log(
+            f"New SD card — wiped host workdir "
+            f"({format_file_size(freed)} freed under {video_dir})"
+        )
+    else:
+        log("New SD card — host workdir already empty")
+    return freed
+
+
 def prune_legacy_compose_empties(temp_dir: Path) -> int:
     """Remove empty legacy `chunk_NN/trip_*.mp4` leftovers."""
     freed = 0

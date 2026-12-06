@@ -35,20 +35,22 @@ tail -f video/Output/.publish_tmp/publish_all.log
 | Старт | `./scripts/autopilot.sh` — HTTP на `127.0.0.1`, открытие браузера, URL в терминале |
 | Нет карты | Ждать 70mai SD без таймаута (как `--wait`); Dashboard: «ожидание карты» |
 | Прогон | Spawn `publish_all_70mai.py --wait --no-dashboard`; при crash — рестарт (как watchdog), **кроме Stop** |
-| Успех / ошибка / Stop | Dashboard остаётся до **Quit** |
+| Успех / ошибка / Stop | Dashboard остаётся в idle: Quit, кнопка **Импорт**, или автозапуск при **новой** флешке |
+| Новая флешка | Wipe host `video/Output` merges/compose → автозапуск import |
 | Quit | Процесс Autopilot завершается |
 
 ## Dashboard
 
 - **Сеть:** только `127.0.0.1`, без логина.
 - **Данные:** тот же `autopilot_status.json` и план, что TTY-дашборд (`autopilot_dashboard.sh` остаётся для отладки).
-- **Экран:** карта, фаза (Import / Compose / Upload / OAuth), Chunk/Trip, диск, YouTube URL, сбои.
+- **Экран:** статус флешки (новая / известная), фаза (Import / Compose / Upload / OAuth), Chunk/Trip, диск, YouTube URL, сбои.
 
 ### Команды
 
 | Кнопка | Действие |
 |--------|----------|
-| **Stop** | Конец **этого** прогона: kill пайплайна, рестарт запрещён. State на SD не трогаем. Следующий прогон — новый запуск Autopilot. |
+| **Импорт** | Ручной старт прогона, когда флешка вставлена и фаза idle (`done` / `stopped` / `error`). Для новой карты перед import очищаются старые merge/compose на хосте. |
+| **Stop** | Конец **этого** прогона: kill пайплайна. Idle ждёт Quit / Импорт / новую флешку. State на SD не трогаем. |
 | **Skip** | Отложить **текущий Chunk** (Deferred Chunk): не compose/upload в этом прогоне, **не** `mark-uploaded`. Следующий Autopilot снова возьмёт Chunk. |
 | **Repair** | Существующий `--repair auto` по текущему сбою; если сбоя нет — no-op. |
 | **Quit** | Выход Autopilot (после ожидания карты / готово / stop / ошибка). |
@@ -63,7 +65,7 @@ tail -f video/Output/.publish_tmp/publish_all.log
 
 ## Вне скоупа
 
-- Автозапуск по USB / `launchd`.
+- Системный `launchd` / автостарт Autopilot при boot (держать `./scripts/autopilot.sh` запущенным).
 - Доступ к Dashboard из LAN.
 - Замена CLI `publish_all_70mai.sh` (остаётся для отладки и скриптов).
 

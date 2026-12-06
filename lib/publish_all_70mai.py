@@ -1165,6 +1165,8 @@ def main() -> int:
                 source,
                 get_or_create_card_id(source, create=not args.dry_run),
                 local_dir=args.temp_dir,
+                video_dir=args.video_dir,
+                types=args.types,
             )
         except OSError as exc:
             log(f"Warning: card identity refresh failed ({exc})")

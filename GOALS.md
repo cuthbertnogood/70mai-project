@@ -106,11 +106,13 @@ Watchdog `./scripts/watch_publish_all_70mai.sh` — **legacy**; для Parking �
 
 ## Autopilot + веб-Dashboard
 
-**`scripts/autopilot.sh`** — one-shot оркестратор с веб-Dashboard на `127.0.0.1`: ожидание SD → import → compose → YouTube → экран результата до Quit. Управление: Stop / Skip / Repair. Движок — тот же `publish_all_70mai.py`; TTY-дашборд (`autopilot_dashboard.sh`) остаётся для отладки.
+**`scripts/autopilot.sh`** — оркестратор с веб-Dashboard на `127.0.0.1`: ожидание SD → import → compose → YouTube → idle до Quit / новой флешки / кнопки **Импорт**. Управление: **Импорт** / Stop / Skip / Repair / Quit. Движок — тот же `publish_all_70mai.py`; TTY-дашборд (`autopilot_dashboard.sh`) остаётся для отладки.
+
+**Новая флешка:** при появлении неизвестной карты (нет/`другой` `card_id`) autopilot **удаляет старые merge/compose на хосте** (`video/Output/`) и автозапускает импорт. В Dashboard — бейдж «флешка: новая» и кнопка **Импорт (новая флешка)** для ручного старта (известная карта — только по кнопке).
 
 ## Что не входит в текущие цели (пока)
 
-- Автоматический запуск по подключению карты (можно добавить отдельно).
+- Системный автозапуск Autopilot при boot / `launchd` (процесс нужно держать запущенным: `./scripts/autopilot.sh`).
 - Доступ к Dashboard из LAN.
 
 ## Backlog — позже

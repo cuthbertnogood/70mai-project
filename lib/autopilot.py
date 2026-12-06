@@ -144,6 +144,7 @@ class AutopilotSupervisor:
         self.dashboard_only = dashboard_only
         self.quit_event = threading.Event()
         self.stop_requested = False
+        self.start_requested = False
         self.child: subprocess.Popen[str] | None = None
         self.diagnostic_child: subprocess.Popen[str] | None = None
         self._source: Path | None = None
@@ -164,6 +165,29 @@ class AutopilotSupervisor:
                 return "Профилирование уже выполняется"
             self._spawn_diagnostics()
             return "Профилирование запущено; результат появится в Dashboard"
+        if action == "start":
+            from autopilot_control import read_run_state
+            from publish_all_70mai import find_sd_card
+
+            phase = str(read_run_state(self.temp_dir).get("phase") or "")
+            if phase in ("running", "restarting", "quitting"):
+                return "Импорт уже выполняется"
+            if self.dashboard_only:
+                return "В режиме dashboard-only запуск недоступен"
+            sd = find_sd_card()
+            if sd is None:
+                return "Нет SD-карты 70mai — вставьте флешку"
+            self._source = sd
+            self.stop_requested = False
+            self.start_requested = True
+            write_run_state(
+                self.temp_dir,
+                phase="restarting",
+                message="запуск импорта по кнопке",
+                stop_requested=False,
+                sd_path=str(sd),
+            )
+            return "Запуск импорта…"
         if action == "quit":
             phase = ""
             try:
@@ -182,6 +206,7 @@ class AutopilotSupervisor:
             return "Выход…"
         if action == "stop":
             self.stop_requested = True
+            self.start_requested = False
             write_command(self.temp_dir, "stop")
             _terminate_pipeline(child_pid=self.child.pid if self.child else None)
             write_run_state(
@@ -391,6 +416,82 @@ class AutopilotSupervisor:
             server.stop()
         return 0
 
+    def _idle_until_next_run(self, server: AutopilotWebServer, last_exit: int) -> bool:
+        """Wait for Quit, Start button, or a newly inserted SD card.
+
+        Returns True to spawn another pipeline run, False when quitting.
+        Auto-starts only when a **new** (unknown) card appears after absence —
+        known cards need the Import button.
+        """
+        from card_identity import is_new_sd_card
+        from publish_all_70mai import find_sd_card
+
+        self.start_requested = False
+        self.stop_requested = False
+        clear_control(self.temp_dir)
+        clear_deferred_for_run(self.temp_dir)
+
+        saw_absent = find_sd_card() is None
+        url = server.url
+
+        while not self.quit_event.is_set():
+            if self.start_requested:
+                self.start_requested = False
+                self.stop_requested = False
+                return True
+
+            sd = find_sd_card()
+            if sd:
+                self._source = sd
+                server.set_source(sd)
+            else:
+                saw_absent = True
+                server.set_source(None)
+
+            if last_exit == EXIT_USER_STOP:
+                phase = "stopped"
+                base = "остановлено"
+            elif last_exit == 0:
+                phase = "done"
+                base = "готово"
+            else:
+                phase = "error"
+                base = f"завершено с кодом {last_exit}"
+
+            if sd is None:
+                phase = "waiting_card"
+                msg = f"{base} — ожидание новой флешки (или Quit)"
+            else:
+                new_card = is_new_sd_card(sd, temp_dir=self.temp_dir)
+                if saw_absent and new_card:
+                    write_run_state(
+                        self.temp_dir,
+                        phase="restarting",
+                        message="новая флешка — автозапуск импорта",
+                        pipeline_exit=last_exit,
+                        sd_path=str(sd),
+                        dashboard_url=url,
+                        stop_requested=False,
+                    )
+                    return True
+                status = "новая" if new_card else "известная"
+                msg = (
+                    f"{base} — флешка {status}; "
+                    "нажмите «Импорт» или Quit"
+                )
+
+            write_run_state(
+                self.temp_dir,
+                phase=phase,
+                message=msg,
+                pipeline_exit=last_exit,
+                sd_path=str(sd) if sd else None,
+                dashboard_url=url,
+                stop_requested=False,
+            )
+            time.sleep(1.0)
+        return False
+
     def run(self) -> int:
         if self.dashboard_only:
             return self.run_dashboard_only()
@@ -415,33 +516,26 @@ class AutopilotSupervisor:
             _open_browser(url)
         pipeline_exit = 0
         try:
-            pipeline_exit = self.run_pipeline_loop()
+            while not self.quit_event.is_set():
+                self.start_requested = False
+                self.stop_requested = False
+                clear_control(self.temp_dir)
+                clear_deferred_for_run(self.temp_dir)
+                try:
+                    pipeline_exit = self.run_pipeline_loop()
+                finally:
+                    if self.child and self.child.poll() is None:
+                        _terminate_pipeline(child_pid=self.child.pid)
+                if self.quit_event.is_set():
+                    break
+                if not self._idle_until_next_run(server, pipeline_exit):
+                    break
         finally:
             if self.child and self.child.poll() is None:
                 _terminate_pipeline(child_pid=self.child.pid)
             if self.diagnostic_child and self.diagnostic_child.poll() is None:
                 self.diagnostic_child.terminate()
-        while not self.quit_event.is_set():
-            if pipeline_exit == EXIT_USER_STOP:
-                phase = "stopped"
-                msg = "остановлено — нажмите Quit"
-            elif pipeline_exit == 0:
-                phase = "done"
-                msg = "готово — нажмите Quit"
-            else:
-                phase = "error"
-                msg = f"завершено с кодом {pipeline_exit} — нажмите Quit"
-            write_run_state(
-                self.temp_dir,
-                phase=phase,
-                message=msg,
-                pipeline_exit=pipeline_exit,
-                sd_path=str(self._source) if self._source else None,
-                dashboard_url=url,
-            )
-            server.set_source(self._source)
-            time.sleep(0.5)
-        server.stop()
+            server.stop()
         return pipeline_exit
 
 
