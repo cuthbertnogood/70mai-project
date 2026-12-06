@@ -5,9 +5,10 @@ For each pending chunk (~120 min of trips, or one Event/Parking mega-file):
   1. if SSD merges already cover the window → skip import
   2. else copy only that window SD→SSD, then concat on SSD
   3. compose 2-cam ~2h MP4; delete 10-min merges (after-compose)
-  4. upload to YouTube ∥ prefetch import of the next chunk (copy/merge)
-  5. delete composed MP4; join prefetch; next chunk
+  4. upload queue (background ``--upload-only`` on ready ``part_NN.mp4``)
+  5. prep continues import → compose without waiting on YouTube; prefetch next chunk
 
+Disable overlap / legacy sequential upload: ``--no-overlap``.
 Disable prefetch: ``--no-prefetch-import``. Run: ./scripts/publish_all_70mai.sh --wait
 """
 
@@ -88,6 +89,10 @@ LOCK_DIR = DEFAULT_TEMP_DIR / ".publish_all.lock"
 SD_POLL_SEC = 15
 PUBLISH_WAIT_SEC = 30
 PUBLISH_WAIT_MAX_SEC = 90
+# Prep pauses while this many composed parts wait for YouTube (disk cap).
+PENDING_PARTS_MAX = 2
+UPLOAD_QUEUE_POLL_SEC = 5.0
+PREP_QUEUE_PAUSE_SEC = 15.0
 _PUBLISH_CMD_RE = re.compile(r"(?:^|[\s/])publish_70mai\.py(?:\s|$)")
 
 # Directories that indicate a 70mai SD card layout.
@@ -713,6 +718,284 @@ class PrefetchImportHandle:
         return self.result
 
 
+def _part_ready_for_upload(path: Path, *, min_bytes: int = 1_000_000) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size >= min_bytes
+    except OSError:
+        return False
+
+
+def count_pending_upload_parts(
+    temp_dir: Path,
+    types: list[str],
+    chunks_by_type: dict[str, list[Any]],
+    state_by_type: dict[str, dict],
+) -> int:
+    """Composed ``part_NN.mp4`` on disk but not yet marked uploaded in state."""
+    from publish_paths import compose_part_path
+
+    n = 0
+    for rt in types:
+        state = state_by_type.get(rt) or {}
+        for chunk in chunks_by_type.get(rt) or []:
+            if chunk_is_done(state, chunk):
+                continue
+            part = compose_part_path(temp_dir, rt, int(chunk.index))
+            if _part_ready_for_upload(part):
+                n += 1
+    return n
+
+
+def find_next_upload_job(
+    temp_dir: Path,
+    types: list[str],
+    chunks_by_type: dict[str, list[Any]],
+    state_by_type: dict[str, dict],
+) -> tuple[str, Any] | None:
+    """Earliest plan-order chunk with a ready ``part_NN.mp4`` pending YouTube."""
+    from publish_paths import compose_part_path
+
+    for rt in types:
+        state = state_by_type.get(rt) or {}
+        for chunk in chunks_by_type.get(rt) or []:
+            if chunk_is_done(state, chunk):
+                continue
+            if is_chunk_deferred(
+                temp_dir, record_type=rt, chunk_index=int(chunk.index)
+            ):
+                continue
+            part = compose_part_path(temp_dir, rt, int(chunk.index))
+            if _part_ready_for_upload(part):
+                return rt, chunk
+    return None
+
+
+UPLOAD_QUEUE_SNAPSHOT = "upload_queue.json"
+
+
+def upload_queue_snapshot_path(temp_dir: Path) -> Path:
+    return temp_dir / ".publish_tmp" / UPLOAD_QUEUE_SNAPSHOT
+
+
+def write_upload_queue_snapshot(
+    temp_dir: Path,
+    *,
+    types: list[str],
+    chunks_by_type: dict[str, list[Any]],
+    state_by_type: dict[str, dict],
+    uploading: tuple[str, int] | None = None,
+    mode: str = "parallel",
+    max_pending_parts: int = PENDING_PARTS_MAX,
+) -> None:
+    """Persist queue state for Dashboard (/api/status) without reloading the plan."""
+    import json
+
+    queue = list_upload_queue(temp_dir, types, chunks_by_type, state_by_type)
+    pending = len(queue)
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "pending": pending,
+        "max_pending_parts": max_pending_parts,
+        "queue": queue,
+        "uploading": None,
+        "ts": time.time(),
+    }
+    if uploading:
+        rt, ci = uploading
+        payload["uploading"] = {"record_type": rt, "chunk_index": int(ci)}
+    path = upload_queue_snapshot_path(temp_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def read_upload_queue_snapshot(temp_dir: Path) -> dict[str, Any] | None:
+    import json
+
+    path = upload_queue_snapshot_path(temp_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def list_upload_queue(
+    temp_dir: Path,
+    types: list[str],
+    chunks_by_type: dict[str, list[Any]],
+    state_by_type: dict[str, dict],
+) -> list[dict[str, Any]]:
+    from import_70mai import format_file_size
+    from publish_paths import compose_part_path
+
+    out: list[dict[str, Any]] = []
+    for rt in types:
+        state = state_by_type.get(rt) or {}
+        for chunk in chunks_by_type.get(rt) or []:
+            if chunk_is_done(state, chunk):
+                continue
+            part = compose_part_path(temp_dir, rt, int(chunk.index))
+            if not _part_ready_for_upload(part):
+                continue
+            try:
+                size_b = part.stat().st_size
+            except OSError:
+                size_b = 0
+            out.append(
+                {
+                    "record_type": rt,
+                    "chunk_index": int(chunk.index),
+                    "part": part.name,
+                    "size": format_file_size(size_b) if size_b else "—",
+                    "path": str(part),
+                }
+            )
+    return out
+
+
+def wait_while_upload_queue_full(
+    *,
+    temp_dir: Path,
+    types: list[str],
+    chunks_by_type: dict[str, list[Any]],
+    state_loaders: dict[str, StateStore],
+    check_disk: Path,
+    min_free_gb: float,
+    max_pending_parts: int = PENDING_PARTS_MAX,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Block prep while too many parts wait upload or disk is low. Returns exit code or 0."""
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return EXIT_USER_STOP
+        state_by_type = {
+            rt: store.load(resume=True, quiet=True) for rt, store in state_loaders.items()
+        }
+        pending = count_pending_upload_parts(
+            temp_dir, types, chunks_by_type, state_by_type
+        )
+        try:
+            from publish_70mai import free_disk_gb
+
+            free = free_disk_gb(check_disk)
+        except Exception:
+            free = 0.0
+        if pending < max_pending_parts and (free >= min_free_gb or pending == 0):
+            return 0
+        log(
+            f"[prep] pause: {pending} part(s) queued for YouTube "
+            f"(max {max_pending_parts}) · disk free "
+            f"{free:.1f} GB (need {min_free_gb:g}) — waiting upload worker…"
+        )
+        time.sleep(PREP_QUEUE_PAUSE_SEC)
+
+
+@dataclass
+class UploadQueueWorker:
+    """Background YouTube uploads for ready ``part_NN.mp4`` (one at a time)."""
+
+    temp_dir: Path
+    types: list[str]
+    chunks_by_type: dict[str, list[Any]]
+    state_loaders: dict[str, StateStore]
+    run_upload: Callable[[str, int], int]
+    log_path: Path
+    dry_run: bool = False
+    _thread: threading.Thread | None = field(default=None, repr=False)
+    _prep_done: threading.Event = field(default_factory=threading.Event, repr=False)
+    _stop: threading.Event = field(default_factory=threading.Event, repr=False)
+    failed: int = 0
+    last_exit: int = 0
+    uploading: tuple[str, int] | None = None
+
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        if self.dry_run:
+            return
+
+        def _run() -> None:
+            log("[upload-queue] worker started — drains part_NN.mp4 ∥ prep")
+            while not self._stop.is_set():
+                state_by_type = {
+                    rt: store.load(resume=True, quiet=True)
+                    for rt, store in self.state_loaders.items()
+                }
+                write_upload_queue_snapshot(
+                    self.temp_dir,
+                    types=self.types,
+                    chunks_by_type=self.chunks_by_type,
+                    state_by_type=state_by_type,
+                    uploading=self.uploading,
+                )
+                job = find_next_upload_job(
+                    self.temp_dir,
+                    self.types,
+                    self.chunks_by_type,
+                    state_by_type,
+                )
+                if job is None:
+                    if self._prep_done.is_set():
+                        break
+                    time.sleep(UPLOAD_QUEUE_POLL_SEC)
+                    continue
+                rt, chunk = job
+                ci = int(chunk.index)
+                self.uploading = (rt, ci)
+                log(
+                    f"[upload-queue] chunk {ci} [{rt}] "
+                    f"({getattr(chunk, 'trip_labels', '')}) — upload-only"
+                )
+                ec = int(self.run_upload(rt, ci))
+                self.last_exit = ec
+                self.uploading = None
+                if ec in (EXIT_USER_STOP, EXIT_SKIP_CHUNK):
+                    self.failed = ec
+                    break
+                st = self.state_loaders[rt].load(resume=True, quiet=True)
+                if chunk_is_done(st, chunk):
+                    log(f"[upload-queue] chunk {ci} [{rt}] — on YouTube")
+                    continue
+                if ec != 0:
+                    self.failed = 1
+                    log(
+                        f"[upload-queue] chunk {ci} [{rt}] exit {ec} — "
+                        f"retry in {int(UPLOAD_QUEUE_POLL_SEC)}s"
+                    )
+                else:
+                    self.failed = 1
+                    log(
+                        f"[upload-queue] chunk {ci} [{rt}] not in state — "
+                        "retry upload"
+                    )
+                time.sleep(UPLOAD_QUEUE_POLL_SEC)
+            log("[upload-queue] worker stopped")
+
+        self._thread = threading.Thread(
+            target=_run,
+            name="upload-queue-worker",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def finish_prep(self) -> None:
+        self._prep_done.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def join(self) -> int:
+        self.finish_prep()
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        return int(self.failed or 0)
+
+
 def next_pending_chunk(
     chunks: list[Any],
     *,
@@ -1164,7 +1447,10 @@ def main() -> int:
     parser.add_argument(
         "--no-overlap",
         action="store_true",
-        help="Disable compose/upload overlap in publish",
+        help=(
+            "Sequential compose then upload per chunk (default: separate upload "
+            "queue ∥ prep)"
+        ),
     )
     parser.add_argument(
         "--repair",
@@ -1450,18 +1736,42 @@ def main() -> int:
         failed = 0
 
         try:
-            # Per-~2h chunk: import → compose → (upload ∥ prefetch next import) → next.
-            # Never import the whole SD card before the first upload.
-            prefetch: PrefetchImportHandle | None = None
+            # Per-~2h chunk: prep (import→compose) ∥ upload queue on part_NN.mp4.
+            chunks_by_type: dict[str, list[Any]] = {}
+            state_loaders: dict[str, StateStore] = {}
+            type_titles: dict[str, str] = {}
+            pending_by_type: dict[str, int] = {}
+            for _rt in args.types:
+                _store = StateStore(
+                    source, args.temp_dir, _rt, state_on_sd=state_on_sd
+                )
+                state_loaders[_rt] = _store
+                _trips, _chunks, _, _, _pending = pending_trips(
+                    source,
+                    [_rt],
+                    _store.load(resume=True),
+                    ffprobe=ffprobe or "ffprobe",
+                    chunk_minutes=args.chunk_minutes,
+                    session_gap=args.session_gap,
+                    state_store=_store,
+                )
+                chunks_by_type[_rt] = _chunks
+                pending_by_type[_rt] = _pending
+                if _pending > 0:
+                    type_titles[_rt] = args.title or auto_title(_trips)
 
-            def _build_publish_cmd(*extra: str) -> list[str]:
+            def _build_publish_cmd(
+                rt: str,
+                chunk_index: int,
+                *extra: str,
+            ) -> list[str]:
                 cmd = [
                     python,
                     "lib/publish_70mai.py",
                     "--source",
                     str(source),
                     "--types",
-                    record_type,
+                    rt,
                     "--video-dir",
                     str(args.video_dir),
                     "--temp-dir",
@@ -1469,7 +1779,7 @@ def main() -> int:
                     "--chunk-minutes",
                     str(args.chunk_minutes),
                     "--chunk",
-                    str(chunk.index),
+                    str(chunk_index),
                     "--resume",
                     "--resume-upload",
                     "--continue-on-error",
@@ -1480,7 +1790,7 @@ def main() -> int:
                     str(token),
                     "--auth-on-sd" if auth_on_sd else "--no-auth-on-sd",
                     "--title",
-                    type_title,
+                    type_titles.get(rt) or args.title or "",
                     "--profile",
                     args.profile,
                     "--privacy",
@@ -1499,25 +1809,44 @@ def main() -> int:
                 cmd.extend(extra)
                 return cmd
 
+            use_upload_queue = not args.no_overlap and not args.dry_run
+            upload_worker: UploadQueueWorker | None = None
+            if use_upload_queue:
+
+                def _run_upload_job(rt: str, chunk_index: int) -> int:
+                    return run_step(
+                        _build_publish_cmd(rt, chunk_index, "--upload-only"),
+                        log_path=args.log,
+                        dry_run=args.dry_run,
+                        control=args.control,
+                        temp_dir=args.temp_dir,
+                        record_type=rt,
+                        chunk_index=chunk_index,
+                    )
+
+                upload_worker = UploadQueueWorker(
+                    temp_dir=args.temp_dir,
+                    types=list(args.types),
+                    chunks_by_type=chunks_by_type,
+                    state_loaders=state_loaders,
+                    run_upload=_run_upload_job,
+                    log_path=args.log,
+                    dry_run=args.dry_run,
+                )
+                upload_worker.start()
+            else:
+                log("Sequential mode (--no-overlap): compose then upload per chunk")
+
+            prefetch: PrefetchImportHandle | None = None
+
             for record_type in args.types:
-                type_store = StateStore(
-                    source, args.temp_dir, record_type, state_on_sd=state_on_sd
-                )
-                type_state = type_store.load(resume=True)
-                type_trips, type_chunks, _, _, type_pending = pending_trips(
-                    source,
-                    [record_type],
-                    type_state,
-                    ffprobe=ffprobe or "ffprobe",
-                    chunk_minutes=args.chunk_minutes,
-                    session_gap=args.session_gap,
-                    state_store=type_store,
-                )
+                type_store = state_loaders[record_type]
+                type_chunks = chunks_by_type[record_type]
+                type_pending = pending_by_type[record_type]
                 if type_pending == 0:
                     log(f"{record_type}: all uploaded, skipping")
                     continue
 
-                type_title = args.title or auto_title(type_trips)
                 log(
                     f"\n>>> {record_type}: {type_pending} pending "
                     f"~{args.chunk_minutes:g} min video(s)"
@@ -1587,19 +1916,26 @@ def main() -> int:
                             f"{chunk.end:%Y-%m-%d %H:%M:%S}"
                         )
 
-                        # Interrupted upload recovery: composed part on disk →
-                        # skip re-import/compose, resume resumable PUT, and
-                        # prefetch the next window in parallel.
                         from publish_paths import compose_part_path
 
                         part_path = compose_part_path(
                             args.temp_dir, record_type, int(chunk.index)
                         )
-                        if (
+                        type_state = type_store.load(resume=True, quiet=True)
+                        part_pending_up = (
                             not repair_now
-                            and part_path.is_file()
-                            and part_path.stat().st_size > 1_000_000
-                        ):
+                            and _part_ready_for_upload(part_path)
+                            and not chunk_is_done(type_state, chunk)
+                        )
+                        if part_pending_up and use_upload_queue:
+                            log(
+                                f"  {part_path.name} on disk "
+                                f"({format_gb(part_path.stat().st_size)}) — "
+                                "upload queue handles YouTube (∥ prep continues)"
+                            )
+                            break
+
+                        if part_pending_up and not use_upload_queue:
                             log(
                                 f"  Resume upload-only: {part_path.name} "
                                 f"({format_gb(part_path.stat().st_size)}) "
@@ -1610,9 +1946,6 @@ def main() -> int:
                                 and not args.skip_import
                                 and not args.dry_run
                             ):
-                                type_state = type_store.load(
-                                    resume=True, quiet=True
-                                )
                                 nxt = next_pending_chunk(
                                     type_chunks,
                                     after_index=int(chunk.index),
@@ -1657,7 +1990,9 @@ def main() -> int:
                                     )
                                     prefetch.start(_prefetch_resume)
                             ec = run_step(
-                                _build_publish_cmd("--upload-only"),
+                                _build_publish_cmd(
+                                    record_type, int(chunk.index), "--upload-only"
+                                ),
                                 log_path=args.log,
                                 dry_run=args.dry_run,
                                 control=args.control,
@@ -1679,9 +2014,6 @@ def main() -> int:
                                 resume=True, quiet=True
                             )
                             if not chunk_is_done(type_state, chunk):
-                                # Exit 0 with Uploaded:0 (e.g. old per-trip
-                                # upload-only looking for deleted trip_*.mp4)
-                                # must not advance past a pending part_NN.mp4.
                                 failed = 1
                                 log(
                                     f"  Retry upload chunk {chunk.index} "
@@ -1689,6 +2021,18 @@ def main() -> int:
                                 )
                                 continue
                             break
+
+                        if use_upload_queue:
+                            wp = wait_while_upload_queue_full(
+                                temp_dir=args.temp_dir,
+                                types=list(args.types),
+                                chunks_by_type=chunks_by_type,
+                                state_loaders=state_loaders,
+                                check_disk=Path("."),
+                                min_free_gb=args.min_free_gb,
+                            )
+                            if wp:
+                                return wp
 
                         force_import = bool(repair_now)
                         repair_store = None
@@ -1806,10 +2150,11 @@ def main() -> int:
                             if live_free is not None:
                                 args.min_free_gb = float(live_free)
 
-                        # 1) Compose (+ prune merges) before upload so disk is free
-                        # for the next import prefetch.
+                        # 1) Compose (+ prune merges); upload queue runs in parallel.
                         ec = run_step(
-                            _build_publish_cmd("--compose-only"),
+                            _build_publish_cmd(
+                                record_type, int(chunk.index), "--compose-only"
+                            ),
                             log_path=args.log,
                             dry_run=args.dry_run,
                             control=args.control,
@@ -1836,7 +2181,7 @@ def main() -> int:
                                 continue
                             break
 
-                        # 2) Prefetch next window's copy/merge while we upload.
+                        # 2) Prefetch next window's copy/merge (∥ upload queue).
                         if (
                             not args.no_prefetch_import
                             and not args.skip_import
@@ -1893,9 +2238,22 @@ def main() -> int:
                                     "SSD merges already ready"
                                 )
 
-                        # 3) Upload current ролик (import N+1 runs in parallel).
+                        if use_upload_queue:
+                            part_path = compose_part_path(
+                                args.temp_dir, record_type, int(chunk.index)
+                            )
+                            if _part_ready_for_upload(part_path):
+                                log(
+                                    f"  Compose done — {part_path.name} "
+                                    "queued for background YouTube upload"
+                                )
+                            break
+
+                        # 3) Legacy: upload inline after compose.
                         ec = run_step(
-                            _build_publish_cmd("--upload-only"),
+                            _build_publish_cmd(
+                                record_type, int(chunk.index), "--upload-only"
+                            ),
                             log_path=args.log,
                             dry_run=args.dry_run,
                             control=args.control,
@@ -1916,7 +2274,6 @@ def main() -> int:
                                 f"Upload [{record_type}] chunk {chunk.index} "
                                 f"finished with errors (exit {ec}) — see {args.log}"
                             )
-                        # Keep the ролик until YouTube OK — do not advance.
                         type_state = type_store.load(resume=True, quiet=True)
                         if not chunk_is_done(type_state, chunk):
                             failed = 1
@@ -1944,6 +2301,14 @@ def main() -> int:
                 )
                 prefetch.join()
                 prefetch = None
+
+            if upload_worker is not None:
+                log("Waiting for upload queue to drain…")
+                uec = upload_worker.join()
+                if uec in (EXIT_USER_STOP, EXIT_SKIP_CHUNK):
+                    return uec
+                if uec != 0:
+                    failed = max(failed, uec)
 
             log("")
             from publish_70mai import cleanup_after_successful_uploads, free_disk_gb

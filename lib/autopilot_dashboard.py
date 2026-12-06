@@ -4490,6 +4490,19 @@ def build_upload_panel(
     Stays active during prefetch import∥upload: status.json may say ``import``
     while ``publish_70mai --upload-only`` still pushes ``part_NN.mp4``.
     """
+    queue_snap: dict | None = None
+    if temp_dir is not None:
+        try:
+            from publish_all_70mai import read_upload_queue_snapshot
+
+            queue_snap = read_upload_queue_snapshot(temp_dir)
+        except Exception:
+            queue_snap = None
+    upload_queue = (
+        list(queue_snap.get("queue") or [])
+        if isinstance(queue_snap, dict)
+        else []
+    )
     st = live if isinstance(live, dict) else {}
     phase = str(st.get("phase") or "")
     procs = processes or []
@@ -4668,6 +4681,16 @@ def build_upload_panel(
                 )
         if pending_note:
             idle_payload["detail"] = pending_note
+        elif upload_queue:
+            names = ", ".join(str(q.get("part") or "") for q in upload_queue[:4])
+            idle_payload["detail"] = (
+                f"очередь upload ({len(upload_queue)}): {names}"
+                + (" …" if len(upload_queue) > 4 else "")
+                + " — фоновый worker зальёт ∥ prep"
+            )
+        idle_payload["upload_queue"] = upload_queue
+        if isinstance(queue_snap, dict) and queue_snap.get("uploading"):
+            idle_payload["uploading_job"] = queue_snap["uploading"]
         return idle_payload
 
     trip_idx = upload_st.get("trip_index")
@@ -4845,6 +4868,26 @@ def build_upload_panel(
         rows_kv.append({"k": "Путь", "v": out_path})
     if detail_line and not any(r["v"] == detail_line for r in rows_kv):
         rows_kv.insert(0, {"k": "Сводка", "v": detail_line})
+    waiting = [
+        q
+        for q in upload_queue
+        if not (
+            isinstance(queue_snap, dict)
+            and queue_snap.get("uploading")
+            and q.get("record_type") == queue_snap["uploading"].get("record_type")
+            and q.get("chunk_index") == queue_snap["uploading"].get("chunk_index")
+        )
+    ]
+    if waiting:
+        rows_kv.append(
+            {
+                "k": "Очередь",
+                "v": ", ".join(
+                    f"{q.get('part')} ({q.get('size', '')})" for q in waiting[:5]
+                )
+                + (" …" if len(waiting) > 5 else ""),
+            }
+        )
 
     return {
         "active": True,
@@ -4866,6 +4909,10 @@ def build_upload_panel(
         "log_lines": log_lines,
         "rows": rows_kv,
         "filemap": filemap,
+        "upload_queue": upload_queue,
+        "uploading_job": (
+            queue_snap.get("uploading") if isinstance(queue_snap, dict) else None
+        ),
     }
 
 

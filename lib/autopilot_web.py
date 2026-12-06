@@ -678,6 +678,15 @@ def build_pipeline_current(
     if phase == "import" or (not phase and proc_roles & {"import", "prefetch"}):
         phase = "import"
 
+    queue_snap: dict[str, Any] | None = None
+    if temp_dir is not None:
+        try:
+            from publish_all_70mai import read_upload_queue_snapshot
+
+            queue_snap = read_upload_queue_snapshot(temp_dir)
+        except Exception:
+            queue_snap = None
+
     tips = _ffmpeg_tips(processes)
     encoding = any("encode" in tip for tip in tips)
     # During compose, ffmpeg ``-f concat`` is trip→roll (import uses phase=import).
@@ -706,6 +715,36 @@ def build_pipeline_current(
         active = {"upload"}
     elif phase == "done":
         done = {"copy", "merge", "compose", "concat", "upload"}
+
+    # Background upload queue: prep chunk (compose/import) must not show as upload step.
+    up_job = (
+        queue_snap.get("uploading")
+        if isinstance(queue_snap, dict)
+        else None
+    )
+    ctx_rt = str(ctx.get("record_type") or "")
+    ctx_ci = int(ctx.get("chunk_index") or 0)
+    bg_upload = (
+        isinstance(up_job, dict)
+        and phase == "upload"
+        and (
+            str(up_job.get("record_type") or "") != ctx_rt
+            or int(up_job.get("chunk_index") or 0) != ctx_ci
+        )
+    )
+    if bg_upload and (encoding or concat_running):
+        if encoding:
+            phase = "compose"
+            done = {"copy", "merge"}
+            active = {"compose"}
+        elif concat_running:
+            phase = "compose"
+            done = {"copy", "merge", "compose"}
+            active = {"concat"}
+        else:
+            phase = "import"
+            active = {"copy", "merge"}
+            done = set()
 
     chunk_vol = _chunk_volume(chunk_rows)
     first = chunk_rows[0]
@@ -740,6 +779,19 @@ def build_pipeline_current(
     compose_f = _active_fields("compose")
     concat_f = _active_fields("concat")
     upload_f = _active_fields("upload")
+    if (
+        isinstance(up_job, dict)
+        and "upload" not in active
+        and int(up_job.get("chunk_index") or 0) > 0
+    ):
+        up_label = (
+            f"фон · {up_job.get('record_type')} "
+            f"part_{int(up_job['chunk_index']):02d}"
+        )
+        if upload_f["detail"]:
+            upload_f = {**upload_f, "detail": f"{upload_f['detail']} · {up_label}"}
+        else:
+            upload_f = {**upload_f, "detail": up_label}
 
     nodes = [
         _pipeline_node(
@@ -1958,6 +2010,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           html += '<div class="upload-log"><strong>лог upload</strong><br>' +
             logs.map(esc).join('<br>') + '</div>';
         }
+      }
+      const q = p.upload_queue || [];
+      if (q.length) {
+        html += '<div class="upload-queue"><strong>Очередь part MP4</strong><ul>' +
+          q.map(item => {
+            const part = esc(item.part || '');
+            const rt = esc(item.record_type || '');
+            const sz = esc(item.size || '');
+            return `<li>${part} · ${rt}${sz ? ' · ' + sz : ''}</li>`;
+          }).join('') + '</ul></div>';
       }
       html += uploadFilemapHtml(p.filemap);
       body.innerHTML = html;
