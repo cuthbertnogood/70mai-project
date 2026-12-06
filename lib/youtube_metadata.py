@@ -21,6 +21,8 @@ COMMENT_MAX_LEN = 7000
 DATETIME_FMT = "%d.%m.%Y %H:%M:%S"
 DATETIME_TITLE_FMT = "%d.%m.%Y %H:%M"
 TIME_ONLY_FMT = "%H:%M"
+# Clips abutting within this gap stay one continuous range in YouTube text.
+CONTIGUOUS_GAP_SECONDS = 2.0
 
 
 def record_type_label(record_type: str) -> str:
@@ -157,6 +159,31 @@ def collect_clip_ranges(
     return []
 
 
+def merge_contiguous_ranges(
+    ranges: list[tuple[datetime, datetime]],
+    *,
+    gap_seconds: float = CONTIGUOUS_GAP_SECONDS,
+) -> list[tuple[datetime, datetime]]:
+    """Collapse abutting clips into continuous wall-clock spans.
+
+    A gap larger than ``gap_seconds`` starts a new span (e.g. two sessions
+    in one video). Overlaps are also merged.
+    """
+    if not ranges:
+        return []
+    ordered = sorted(ranges, key=lambda pair: (pair[0], pair[1]))
+    merged: list[tuple[datetime, datetime]] = [ordered[0]]
+    gap = timedelta(seconds=max(0.0, float(gap_seconds)))
+    for start, end in ordered[1:]:
+        cur_start, cur_end = merged[-1]
+        if start <= cur_end + gap:
+            if end > cur_end:
+                merged[-1] = (cur_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def build_youtube_title(
     base_title: str,
     record_type: str,
@@ -185,23 +212,25 @@ def build_youtube_body(
 ) -> str:
     type_ru = record_type_label(record_type)
     header = f"Тип: {type_ru}\n"
-    if not ranges:
+    spans = merge_contiguous_ranges(ranges)
+    if not spans:
         return header.strip()
 
     lines = [header, ""]
     used = len(header) + 1
     omitted = 0
-    for idx, (start, end) in enumerate(ranges, start=1):
-        line = f"Клип {idx}: {_format_dt(start)} — {_format_dt(end)}\n"
+    for idx, (start, end) in enumerate(spans, start=1):
+        line = f"{_format_dt(start)} — {_format_dt(end)}\n"
         if used + len(line) > max_len:
-            omitted = len(ranges) - idx + 1
+            omitted = len(spans) - idx + 1
             break
         lines.append(line.rstrip("\n"))
         used += len(line)
 
     if omitted:
         footer = (
-            f"… и ещё {omitted} клипов (список обрезан из‑за лимита YouTube)"
+            f"… и ещё {omitted} диапазонов "
+            "(список обрезан из‑за лимита YouTube)"
         )
         while lines and len("\n".join(lines + [footer])) > max_len:
             lines.pop()

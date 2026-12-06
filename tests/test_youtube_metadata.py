@@ -34,23 +34,64 @@ class YouTubeMetadataFormatTests(unittest.TestCase):
         title = ym.build_youtube_title("70mai very long base title prefix", "Normal", [(start, end)])
         self.assertLessEqual(len(title), ym.TITLE_MAX_LEN)
 
-    def test_build_youtube_body_lists_clips(self) -> None:
+    def test_merge_contiguous_ranges_collapses_abutting(self) -> None:
+        t0 = datetime(2025, 7, 15, 18, 11, 57)
+        ranges = [
+            (t0 + timedelta(minutes=i), t0 + timedelta(minutes=i + 1))
+            for i in range(5)
+        ]
+        # Gap after clip 5 (>2s), then two more abutting clips.
+        gap_start = ranges[-1][1] + timedelta(seconds=27)
+        ranges.extend(
+            [
+                (gap_start, gap_start + timedelta(minutes=1)),
+                (gap_start + timedelta(minutes=1), gap_start + timedelta(minutes=2)),
+            ]
+        )
+        spans = ym.merge_contiguous_ranges(ranges)
+        self.assertEqual(len(spans), 2)
+        self.assertEqual(spans[0], (t0, t0 + timedelta(minutes=5)))
+        self.assertEqual(
+            spans[1],
+            (gap_start, gap_start + timedelta(minutes=2)),
+        )
+
+    def test_build_youtube_body_lists_continuous_spans(self) -> None:
         start = datetime(2025, 8, 10, 9, 59, 47)
-        end = start + timedelta(seconds=30)
-        body = ym.build_youtube_body("Parking", [(start, end)])
+        mid = start + timedelta(seconds=30)
+        end = mid + timedelta(seconds=30)
+        body = ym.build_youtube_body("Parking", [(start, mid), (mid, end)])
         self.assertIn("Тип: запись парковки", body)
-        self.assertIn("Клип 1:", body)
-        self.assertIn("10.08.2025 09:59:47", body)
+        self.assertNotIn("Клип", body)
+        self.assertIn("10.08.2025 09:59:47 — 10.08.2025 10:00:47", body)
+        self.assertEqual(body.count(" — "), 1)
+
+    def test_build_youtube_body_splits_on_gap(self) -> None:
+        a0 = datetime(2025, 7, 15, 18, 11, 57)
+        a1 = datetime(2025, 7, 15, 18, 40, 24)
+        b0 = datetime(2026, 11, 9, 4, 31, 46)
+        b1 = datetime(2026, 11, 9, 5, 6, 44)
+        c0 = datetime(2026, 11, 9, 5, 7, 11)
+        c1 = datetime(2026, 11, 9, 5, 29, 11)
+        body = ym.build_youtube_body(
+            "Parking",
+            [(a0, a1), (b0, b1), (c0, c1)],
+        )
+        self.assertIn("15.07.2025 18:11:57 — 15.07.2025 18:40:24", body)
+        self.assertIn("09.11.2026 04:31:46 — 09.11.2026 05:06:44", body)
+        self.assertIn("09.11.2026 05:07:11 — 09.11.2026 05:29:11", body)
 
     def test_build_youtube_body_truncates_long_list(self) -> None:
+        # Force many non-contiguous spans so truncation still kicks in.
         ranges = []
         t0 = datetime(2025, 1, 1, 0, 0, 0)
-        for i in range(500):
-            start = t0 + timedelta(minutes=i)
+        for i in range(80):
+            start = t0 + timedelta(minutes=i * 10)
             ranges.append((start, start + timedelta(seconds=30)))
         body = ym.build_youtube_body("Event", ranges, max_len=800)
         self.assertIn("… и ещё", body)
-        self.assertLess(len(body), len(ranges) * 60)
+        self.assertIn("диапазонов", body)
+        self.assertLessEqual(len(body), 800)
 
 
 class YouTubeMetadataCollectTests(unittest.TestCase):
