@@ -751,18 +751,22 @@ def _clip_status_from_sd_trips(
     return uploaded, merged
 
 
-def _host_merge_names(video_dir: Path | None) -> set[str]:
-    """Names of merge outputs that really exist on the host (SSD)."""
-    names: set[str] = set()
+def _host_merge_names(video_dir: Path | None) -> set[str] | None:
+    """Names of merge outputs on SSD, or None when the host scan is unavailable.
+
+    None means “do not validate ledger against disk” (e.g. no video_dir).
+    An empty set means the directory exists but has no merge MP4s.
+    """
     if video_dir is None or not video_dir.is_dir():
-        return names
+        return None
+    names: set[str] = set()
     try:
         for path in video_dir.rglob("*.mp4"):
             if ".merge_stage" in path.parts:
                 continue
             names.add(path.name)
     except OSError:
-        pass
+        return None
     return names
 
 

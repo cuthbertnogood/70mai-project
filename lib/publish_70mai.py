@@ -1163,6 +1163,7 @@ def _precompose_repair(
     temp_dir: Path,
     chunk: ChunkPlan,
     repair: str,
+    min_free_gb: float = 20.0,
 ) -> None:
     """Diagnose short merges; delete + one import when SD is present.
 
@@ -1216,6 +1217,8 @@ def _precompose_repair(
         chunk.record_type,
         "--output",
         str(video_dir),
+        "--min-free-gb",
+        str(min_free_gb),
         "--state-on-sd",
         "--skip-inventory-refresh",
     ]
@@ -1412,6 +1415,7 @@ def publish_and_upload_trips(
             temp_dir=temp_dir,
             chunk=chunk,
             repair=repair,
+            min_free_gb=min_free_gb,
         )
 
     chunk_dir = compose_chunk_dir(temp_dir, record_type, chunk.index)
@@ -1901,7 +1905,11 @@ def main() -> None:
         type=float,
         default=20.0,
         metavar="GB",
-        help="Disk reserve before each compose (default: 20)",
+        help=(
+            "Disk reserve on the output volume (default: 20). "
+            "Import/repair aborts if free space would breach it; "
+            "compose waits/prunes then retries"
+        ),
     )
     parser.add_argument(
         "--no-overlap",

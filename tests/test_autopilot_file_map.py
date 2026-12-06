@@ -103,6 +103,16 @@ class AutopilotFileMapTests(unittest.TestCase):
             self.assertEqual(front_names, [early.name, late.name])
             self.assertEqual(payload["groups"][0]["blocks"][0]["st"], "oncard")
 
+    def test_host_merge_names_none_without_video_dir(self) -> None:
+        from autopilot_file_map import _host_merge_names
+
+        self.assertIsNone(_host_merge_names(None))
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "nope"
+            self.assertIsNone(_host_merge_names(missing))
+            root = Path(tmp)
+            self.assertEqual(_host_merge_names(root), set())
+
     def test_stale_ledger_merge_without_ssd_file_is_reset(self) -> None:
         from datetime import datetime, timedelta
 
@@ -145,6 +155,10 @@ class AutopilotFileMapTests(unittest.TestCase):
         )
         self.assertEqual(
             _resolve_status(clip, host_names=set(), **kwargs), "oncard"
+        )
+        # no host scan (video_dir missing) -> trust ledger, do not demote
+        self.assertEqual(
+            _resolve_status(clip, host_names=None, **kwargs), "merged"
         )
         # output really on SSD -> stays merged
         self.assertEqual(

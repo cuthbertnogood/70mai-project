@@ -1062,7 +1062,11 @@ def main() -> int:
         type=float,
         default=20.0,
         metavar="GB",
-        help="Disk reserve before each compose (default: 20)",
+        help=(
+            "Disk reserve on the output volume (default: 20). "
+            "Import aborts if free space would breach it; "
+            "compose waits/prunes then retries"
+        ),
     )
     parser.add_argument(
         "--no-dashboard",
