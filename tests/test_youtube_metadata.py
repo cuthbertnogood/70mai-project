@@ -56,6 +56,33 @@ class YouTubeMetadataFormatTests(unittest.TestCase):
             (gap_start, gap_start + timedelta(minutes=2)),
         )
 
+    def test_merge_spans_video_offsets_wall_vs_slot(self) -> None:
+        a0 = datetime(2025, 7, 15, 18, 11, 57)
+        a1 = datetime(2025, 7, 15, 18, 40, 24)
+        b0 = datetime(2026, 11, 9, 4, 31, 46)
+        b1 = datetime(2026, 11, 9, 5, 6, 44)
+        c0 = datetime(2026, 11, 9, 5, 7, 11)
+        c1 = datetime(2026, 11, 9, 5, 29, 11)
+        wall = ym.merge_contiguous_spans(
+            [(a0, a1), (b0, b1), (c0, c1)], mode="wall"
+        )
+        self.assertEqual(len(wall), 3)
+        self.assertEqual(wall[0][2], 0.0)
+        # Large July→Nov hole is a trip boundary (not in video).
+        self.assertEqual(wall[1][2], (a1 - a0).total_seconds())
+        # 27s hole inside Nov session is black-filled in wall mode.
+        self.assertEqual(
+            wall[2][2],
+            (a1 - a0).total_seconds() + (c0 - b0).total_seconds(),
+        )
+        slot = ym.merge_contiguous_spans(
+            [(a0, a1), (b0, b1), (c0, c1)], mode="slot"
+        )
+        self.assertEqual(
+            slot[2][2],
+            (a1 - a0).total_seconds() + (b1 - b0).total_seconds(),
+        )
+
     def test_build_youtube_body_lists_continuous_spans(self) -> None:
         start = datetime(2025, 8, 10, 9, 59, 47)
         mid = start + timedelta(seconds=30)
@@ -63,8 +90,23 @@ class YouTubeMetadataFormatTests(unittest.TestCase):
         body = ym.build_youtube_body("Parking", [(start, mid), (mid, end)])
         self.assertIn("Тип: запись парковки", body)
         self.assertNotIn("Клип", body)
-        self.assertIn("10.08.2025 09:59:47 — 10.08.2025 10:00:47", body)
+        self.assertIn("0:00  10.08.2025 09:59:47 — 10.08.2025 10:00:47", body)
         self.assertEqual(body.count(" — "), 1)
+
+    def test_build_youtube_body_links_with_video_id(self) -> None:
+        a0 = datetime(2025, 7, 15, 18, 11, 57)
+        a1 = datetime(2025, 7, 15, 18, 40, 24)
+        b0 = datetime(2026, 11, 9, 4, 31, 46)
+        b1 = datetime(2026, 11, 9, 5, 6, 44)
+        body = ym.build_youtube_body(
+            "Normal",
+            [(a0, a1), (b0, b1)],
+            video_id="hi8I4bIZRUQ",
+        )
+        self.assertIn("https://youtu.be/hi8I4bIZRUQ?t=0  ", body)
+        offset = int((a1 - a0).total_seconds())
+        self.assertIn(f"https://youtu.be/hi8I4bIZRUQ?t={offset}  ", body)
+        self.assertIn("15.07.2025 18:11:57 — 15.07.2025 18:40:24", body)
 
     def test_build_youtube_body_splits_on_gap(self) -> None:
         a0 = datetime(2025, 7, 15, 18, 11, 57)
@@ -80,6 +122,7 @@ class YouTubeMetadataFormatTests(unittest.TestCase):
         self.assertIn("15.07.2025 18:11:57 — 15.07.2025 18:40:24", body)
         self.assertIn("09.11.2026 04:31:46 — 09.11.2026 05:06:44", body)
         self.assertIn("09.11.2026 05:07:11 — 09.11.2026 05:29:11", body)
+        self.assertIn("0:00  ", body)
 
     def test_build_youtube_body_truncates_long_list(self) -> None:
         # Force many non-contiguous spans so truncation still kicks in.

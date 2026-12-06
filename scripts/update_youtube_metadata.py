@@ -247,16 +247,17 @@ def main(argv: list[str] | None = None) -> int:
             wall_end=wall_end,
             source=args.source,
             ffprobe=ffprobe,
+            video_id=str(job["video_id"]),
         )
 
         log("")
         log(f"=== {job['video_id']} [{job['record_type']}] ===")
         log(f"  Title: {title}")
         log(f"  Clips: {len(clip_ranges)}")
-        preview = body.splitlines()[:4]
+        preview = body.splitlines()[:6]
         for line in preview:
             log(f"  {line}")
-        if len(body.splitlines()) > 4:
+        if len(body.splitlines()) > 6:
             log("  …")
 
         if not args.apply:

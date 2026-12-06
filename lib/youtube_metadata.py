@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from import_70mai import log
-from plan_estimate import SINGLE_VIDEO_TYPES
+from plan_estimate import DEFAULT_SESSION_GAP, SINGLE_VIDEO_TYPES
 
 RECORD_TYPE_RU: dict[str, str] = {
     "Normal": "простые записи",
@@ -23,6 +23,8 @@ DATETIME_TITLE_FMT = "%d.%m.%Y %H:%M"
 TIME_ONLY_FMT = "%H:%M"
 # Clips abutting within this gap stay one continuous range in YouTube text.
 CONTIGUOUS_GAP_SECONDS = 2.0
+# Wall-mode black fill between clips only up to a session gap (Normal).
+WALL_FILL_GAP_SECONDS = float(DEFAULT_SESSION_GAP)
 
 
 def record_type_label(record_type: str) -> str:
@@ -159,29 +161,88 @@ def collect_clip_ranges(
     return []
 
 
+def format_video_timecode(seconds: float) -> str:
+    """YouTube-clickable timecode: ``M:SS`` or ``H:MM:SS``."""
+    total = max(0, int(round(float(seconds))))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def youtube_time_url(video_id: str, seconds: float) -> str:
+    return f"https://youtu.be/{video_id}?t={max(0, int(round(float(seconds))))}"
+
+
+def _timeline_mode(record_type: str) -> str:
+    return "slot" if record_type in SINGLE_VIDEO_TYPES else "wall"
+
+
 def merge_contiguous_ranges(
     ranges: list[tuple[datetime, datetime]],
     *,
     gap_seconds: float = CONTIGUOUS_GAP_SECONDS,
 ) -> list[tuple[datetime, datetime]]:
-    """Collapse abutting clips into continuous wall-clock spans.
+    """Collapse abutting clips into continuous wall-clock spans."""
+    return [
+        (start, end)
+        for start, end, _offset in merge_contiguous_spans(
+            ranges, gap_seconds=gap_seconds, mode="slot"
+        )
+    ]
 
-    A gap larger than ``gap_seconds`` starts a new span (e.g. two sessions
-    in one video). Overlaps are also merged.
+
+def merge_contiguous_spans(
+    ranges: list[tuple[datetime, datetime]],
+    *,
+    gap_seconds: float = CONTIGUOUS_GAP_SECONDS,
+    mode: str = "slot",
+    wall_fill_gap_seconds: float = WALL_FILL_GAP_SECONDS,
+) -> list[tuple[datetime, datetime, float]]:
+    """Collapse abutting clips; return ``(wall_start, wall_end, video_offset)``.
+
+    ``slot`` (Event/Parking): packed timeline — only clip durations count.
+    ``wall`` (Normal): small holes (≤ session gap) are black-filled in the
+    video; larger holes are trip boundaries and are not added to the offset.
     """
     if not ranges:
         return []
     ordered = sorted(ranges, key=lambda pair: (pair[0], pair[1]))
-    merged: list[tuple[datetime, datetime]] = [ordered[0]]
-    gap = timedelta(seconds=max(0.0, float(gap_seconds)))
-    for start, end in ordered[1:]:
-        cur_start, cur_end = merged[-1]
-        if start <= cur_end + gap:
+    abut = timedelta(seconds=max(0.0, float(gap_seconds)))
+    fill_limit = max(float(gap_seconds), float(wall_fill_gap_seconds))
+
+    spans: list[tuple[datetime, datetime, float]] = []
+    video_t = 0.0
+    prev_end: datetime | None = None
+    cur_start: datetime | None = None
+    cur_end: datetime | None = None
+    cur_offset = 0.0
+
+    def flush() -> None:
+        nonlocal cur_start, cur_end, cur_offset
+        if cur_start is not None and cur_end is not None:
+            spans.append((cur_start, cur_end, cur_offset))
+        cur_start = cur_end = None
+
+    for start, end in ordered:
+        if prev_end is not None:
+            hole = (start - prev_end).total_seconds()
+            if mode == "wall" and hole > gap_seconds and hole <= fill_limit:
+                video_t += hole
+        clip_offset = video_t
+        video_t += max(0.0, (end - start).total_seconds())
+
+        if cur_end is not None and start <= cur_end + abut:
             if end > cur_end:
-                merged[-1] = (cur_start, end)
+                cur_end = end
         else:
-            merged.append((start, end))
-    return merged
+            flush()
+            cur_start, cur_end, cur_offset = start, end, clip_offset
+        prev_end = end if prev_end is None else max(prev_end, end)
+
+    flush()
+    return spans
 
 
 def build_youtube_title(
@@ -204,23 +265,37 @@ def build_youtube_title(
     return title[:TITLE_MAX_LEN]
 
 
+def _format_span_line(
+    start: datetime,
+    end: datetime,
+    offset_sec: float,
+    *,
+    video_id: str | None,
+) -> str:
+    wall = f"{_format_dt(start)} — {_format_dt(end)}"
+    if video_id:
+        return f"{youtube_time_url(video_id, offset_sec)}  {wall}"
+    return f"{format_video_timecode(offset_sec)}  {wall}"
+
+
 def build_youtube_body(
     record_type: str,
     ranges: list[tuple[datetime, datetime]],
     *,
     max_len: int = DESCRIPTION_MAX_LEN,
+    video_id: str | None = None,
 ) -> str:
     type_ru = record_type_label(record_type)
     header = f"Тип: {type_ru}\n"
-    spans = merge_contiguous_ranges(ranges)
+    spans = merge_contiguous_spans(ranges, mode=_timeline_mode(record_type))
     if not spans:
         return header.strip()
 
     lines = [header, ""]
     used = len(header) + 1
     omitted = 0
-    for idx, (start, end) in enumerate(spans, start=1):
-        line = f"{_format_dt(start)} — {_format_dt(end)}\n"
+    for idx, (start, end, offset) in enumerate(spans, start=1):
+        line = _format_span_line(start, end, offset, video_id=video_id) + "\n"
         if used + len(line) > max_len:
             omitted = len(spans) - idx + 1
             break
@@ -251,6 +326,7 @@ def build_youtube_metadata(
     wall_end: datetime | None = None,
     source: Path | None = None,
     ffprobe: str = "ffprobe",
+    video_id: str | None = None,
 ) -> tuple[str, str, str, list[tuple[datetime, datetime]]]:
     """Return (title, description, comment, clip_ranges)."""
     ranges = collect_clip_ranges(
@@ -262,6 +338,10 @@ def build_youtube_metadata(
         ffprobe=ffprobe,
     )
     title = build_youtube_title(base_title, record_type, ranges)
-    description = build_youtube_body(record_type, ranges, max_len=DESCRIPTION_MAX_LEN)
-    comment = build_youtube_body(record_type, ranges, max_len=COMMENT_MAX_LEN)
+    description = build_youtube_body(
+        record_type, ranges, max_len=DESCRIPTION_MAX_LEN, video_id=video_id
+    )
+    comment = build_youtube_body(
+        record_type, ranges, max_len=COMMENT_MAX_LEN, video_id=video_id
+    )
     return title, description, comment, ranges
