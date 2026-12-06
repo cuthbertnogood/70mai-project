@@ -944,20 +944,114 @@ def build_file_map_payload(
         }
 
 
-def _reload_dashboard_module():
-    """Pick up HTML/API code changes without restarting Autopilot.
+# Dashboard surface only — supervisor/pipeline (autopilot.py, publish_*)
+# still need a process restart. Order: dependencies before dependents.
+_HOT_RELOAD_MODULES: tuple[str, ...] = (
+    "import_state",
+    "autopilot_control",
+    "problem_log",
+    "autopilot_dashboard_view",
+    "autopilot_dashboard",
+    "autopilot_sd_table",
+    "autopilot_file_map",
+)
 
-    Do **not** clear filemap/SD caches here — that ran on every GET and forced a
-    full SD rescan, hanging `/api/status` while import/compose also touch the card.
+# Survives importlib.reload(self): lock + fingerprints live on sys.
+_HOT_RELOAD_STATE_KEY = "_70mai_autopilot_web_hot"
+
+# Mirror for tests / debugging (updated after each check/reload).
+_HOT_RELOAD_FPS: dict[str, tuple[int, int, int]] | None = None
+
+
+def _hot_reload_state() -> dict[str, Any]:
+    state = getattr(sys, _HOT_RELOAD_STATE_KEY, None)
+    if not isinstance(state, dict) or "lock" not in state:
+        state = {"lock": threading.Lock(), "fps": None}
+        setattr(sys, _HOT_RELOAD_STATE_KEY, state)
+    return state
+
+
+def _hot_reload_watch_paths() -> list[Path]:
+    here = Path(__file__).resolve()
+    lib = here.parent
+    paths = [lib / f"{name}.py" for name in _HOT_RELOAD_MODULES]
+    paths.append(here)
+    return paths
+
+
+def _hot_reload_fingerprint(path: Path) -> tuple[int, int, int]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
+    except OSError:
+        return (-1, -1, -1)
+
+
+def _reload_dashboard_module(*, force: bool = False):
+    """Pick up dashboard HTML/API code without restarting Autopilot.
+
+    Cheap mtime check on every poll; ``importlib.reload`` only when sources
+    change. Do **not** clear filemap/SD caches on every GET — that forced a
+    full SD rescan and hung ``/api/status`` while import/compose touch the card.
+    After a real reload, warm caches are dropped so logic fixes show immediately.
     """
     import importlib
 
-    import autopilot_file_map as file_map
-    import autopilot_sd_table as sd_table
-
-    importlib.reload(sd_table)
-    importlib.reload(file_map)
-    return importlib.reload(sys.modules[__name__])
+    global _HOT_RELOAD_FPS
+    state = _hot_reload_state()
+    paths = _hot_reload_watch_paths()
+    fps = {str(path): _hot_reload_fingerprint(path) for path in paths}
+    with state["lock"]:
+        prev = state.get("fps")
+        if not force and prev is not None and fps == prev:
+            _HOT_RELOAD_FPS = prev
+            return sys.modules[__name__]
+        if prev is None and not force:
+            # Baseline fingerprints only — avoid reload storm on first poll.
+            state["fps"] = fps
+            _HOT_RELOAD_FPS = fps
+            return sys.modules[__name__]
+        changed = [
+            Path(key).name
+            for key, fp in fps.items()
+            if prev is None or prev.get(key) != fp
+        ]
+        names = list(_HOT_RELOAD_MODULES) + [__name__]
+        for name in names:
+            mod = sys.modules.get(name)
+            if mod is None:
+                try:
+                    mod = importlib.import_module(name)
+                except Exception as exc:
+                    print(f"WARN: hot-reload import {name}: {exc}", flush=True)
+                    continue
+            try:
+                importlib.reload(mod)
+            except Exception as exc:
+                print(f"WARN: hot-reload {name}: {exc}", flush=True)
+        # Drop warm caches so UI picks up logic fixes (reload alone may leave
+        # stale entries if a module skipped reload).
+        try:
+            fm = sys.modules.get("autopilot_file_map")
+            if fm is not None and hasattr(fm, "clear_file_map_cache"):
+                fm.clear_file_map_cache()
+        except Exception:
+            pass
+        try:
+            sd = sys.modules.get("autopilot_sd_table")
+            if sd is not None and hasattr(sd, "clear_sd_table_cache"):
+                sd.clear_sd_table_cache()
+        except Exception:
+            pass
+        state["fps"] = fps
+        # reload(self) re-executes this module — restore mirror on new globals.
+        sys.modules[__name__]._HOT_RELOAD_FPS = fps  # type: ignore[attr-defined]
+        try:
+            label = ", ".join(changed) if changed else "force"
+            print(f"[dashboard] hot-reload: {label}", flush=True)
+        except OSError:
+            pass
+        return sys.modules[__name__]
 
 
 def _read_diagnostics(temp_dir: Path) -> dict[str, Any]:
@@ -1584,7 +1678,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
     setInterval(tick, 1000);
-    setInterval(tickFileMap, 15000);
+    setInterval(tickFileMap, 5000);
     tick();
     tickFileMap();
   </script>
@@ -1664,9 +1758,10 @@ class AutopilotWebServer:
 
             def do_GET(self) -> None:
                 path = urlparse(self.path).path
-                # Hot-reload only for the HTML shell; API keeps warm caches.
+                # mtime-gated: HTML + API pick up lib edits without restarting
+                # Autopilot; unchanged polls keep warm filemap/SD caches.
+                aw = _reload_dashboard_module()
                 if path in ("/", "/index.html"):
-                    aw = _reload_dashboard_module()
                     body = aw._dashboard_html_bytes()
                     try:
                         self.send_response(200)
@@ -1678,7 +1773,6 @@ class AutopilotWebServer:
                     except _client_gone:
                         pass
                     return
-                aw = sys.modules[__name__]
                 if path == "/api/status":
                     payload = aw.build_status_payload(
                         temp_dir=outer._temp_dir,

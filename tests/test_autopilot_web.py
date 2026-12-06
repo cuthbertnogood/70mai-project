@@ -298,6 +298,35 @@ class AutopilotWebTests(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_hot_reload_skips_when_unchanged(self) -> None:
+        import sys
+
+        import autopilot_web as aw
+
+        setattr(sys, aw._HOT_RELOAD_STATE_KEY, {"lock": __import__("threading").Lock(), "fps": None})
+        first = aw._reload_dashboard_module()
+        second = aw._reload_dashboard_module()
+        self.assertIs(first, second)
+        self.assertIsNotNone(aw._HOT_RELOAD_FPS)
+
+    def test_hot_reload_picks_up_mtime_change(self) -> None:
+        import sys
+        import threading
+
+        import autopilot_web as aw
+
+        setattr(sys, aw._HOT_RELOAD_STATE_KEY, {"lock": threading.Lock(), "fps": None})
+        aw._reload_dashboard_module()
+        before = dict(aw._HOT_RELOAD_FPS or {})
+        self.assertTrue(before)
+        # Touch a watched dashboard module without rewriting logic.
+        target = Path(aw.__file__).resolve().with_name("autopilot_sd_table.py")
+        target.touch()
+        reloaded = aw._reload_dashboard_module()
+        self.assertIs(reloaded, sys.modules["autopilot_web"])
+        self.assertIsNotNone(aw._HOT_RELOAD_FPS)
+        self.assertNotEqual(before, aw._HOT_RELOAD_FPS)
+
     def test_control_post_stop(self) -> None:
         seen: list[str] = []
         quit_event = threading.Event()
