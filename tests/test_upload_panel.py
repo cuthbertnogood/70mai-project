@@ -205,6 +205,58 @@ class UploadPanelTests(unittest.TestCase):
         self.assertEqual(panel["rows"], [])
         self.assertEqual(panel["filemap"]["files"], 0)
 
+    def test_upload_panel_shows_processing_wait_reason(self) -> None:
+        """At 100% + URL the panel must explain post-PUT YouTube wait."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".publish_tmp"
+            root.mkdir()
+            (root / "Normal").mkdir()
+            (root / "Normal" / "part_01.mp4").write_bytes(b"z" * 8192)
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            (root / "publish_all.log").write_text(
+                f"{now}   Upload part_01.mp4: [██████████] "
+                f"2.26 GB/2.26 GB (100%) | 5.8 MB/s | 6m 28s elapsed | ETA 0s\n"
+                f"{now}   YouTube processing… duration still 0s "
+                f"(attempt 2, retry in 20s) https://youtu.be/hi8l4blZRUQ\n",
+                encoding="utf-8",
+            )
+            live = {
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "phase": "upload",
+                "record_type": "Normal",
+                "chunk_index": 1,
+                "trip_index": 1,
+                "percent": 100.0,
+                "eta": "0s",
+                "elapsed": "6m 28s",
+                "youtube_url": "https://youtu.be/hi8l4blZRUQ",
+                "reason": "YouTube processing… duration 0s (попытка 2, через 20s)",
+                "detail": "YouTube processing… duration 0s (попытка 2, через 20s)",
+            }
+            panel = build_upload_panel(
+                temp_dir=root,
+                live=live,
+                processes=[
+                    PipelineProc(77, 400, "publish", "publish_70mai.py"),
+                ],
+                rows=[
+                    {
+                        "record_type": "Normal",
+                        "chunk_index": 1,
+                        "chunk_display_index": 1,
+                        "chunk_total": 6,
+                        "status": "upload",
+                        "trip_index": 1,
+                    }
+                ],
+                types=["Normal"],
+            )
+            self.assertTrue(panel["active"])
+            self.assertIn("processing", panel["wait_reason"].lower())
+            keys = {r["k"]: r["v"] for r in panel["rows"]}
+            self.assertIn("Сейчас", keys)
+            self.assertIn("processing", keys["Сейчас"].lower())
+
     def test_upload_queue_and_flow_on_disk(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

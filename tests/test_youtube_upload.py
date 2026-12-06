@@ -279,6 +279,7 @@ class YouTubeDurationTests(unittest.TestCase):
             self.assertEqual(actual, 7200.0)
 
     def test_verify_retries_while_youtube_processing(self) -> None:
+        waits: list[tuple[int, float, str]] = []
         with (
             patch.object(
                 youtube_upload,
@@ -294,10 +295,13 @@ class YouTubeDurationTests(unittest.TestCase):
                 token_path=Path("t.json"),
                 poll_sec=1.0,
                 max_wait_sec=60.0,
+                on_wait=lambda a, w, v: waits.append((a, w, v)),
             )
             self.assertEqual(actual, 7200.0)
             self.assertEqual(fetch.call_count, 3)
             self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(len(waits), 2)
+            self.assertEqual(waits[0][2], "abc123")
 
 
 if __name__ == "__main__":

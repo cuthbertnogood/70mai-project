@@ -788,13 +788,20 @@ def write_upload_queue_snapshot(
     uploading: tuple[str, int] | None = None,
     mode: str = "parallel",
     max_pending_parts: int = PENDING_PARTS_MAX,
-    wait_reason: str = "",
+    wait_reason: str | None = None,
 ) -> None:
-    """Persist queue state for Dashboard (/api/status) without reloading the plan."""
+    """Persist queue state for Dashboard (/api/status) without reloading the plan.
+
+    ``wait_reason=None`` keeps the previous value (prep-pause must survive worker
+    polls); pass ``""`` to clear.
+    """
     import json
 
     queue = list_upload_queue(temp_dir, types, chunks_by_type, state_by_type)
     pending = len(queue)
+    if wait_reason is None:
+        prev = read_upload_queue_snapshot(temp_dir) or {}
+        wait_reason = str(prev.get("wait_reason") or "")
     payload: dict[str, Any] = {
         "mode": mode,
         "pending": pending,

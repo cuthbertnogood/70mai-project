@@ -2102,6 +2102,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         if (pct != null) {
           html += `<div class="upload-bar"><i style="width:${pct.toFixed(1)}%"></i></div>`;
         }
+        if (p.wait_reason) {
+          html += `<div class="compose-idle upload-wait">${esc(p.wait_reason)}</div>`;
+        }
         const rows = p.rows || [];
         if (rows.length) {
           html += '<div class="compose-grid">' + rows.map(r => {

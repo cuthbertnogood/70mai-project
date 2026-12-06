@@ -4558,6 +4558,11 @@ def build_upload_panel_flow(
             "playlist + title",
             "publish API",
             pub_state,
+            detail=(
+                "ждём processing (duration)"
+                if pub_state == "active"
+                else ""
+            ),
             files_n=1 if pub_state == "done" else None,
         ),
     ]
@@ -4786,16 +4791,18 @@ def _resolve_upload_wait_reason(
             return body[:160]
     if snap_reason:
         return snap_reason[:160]
-    # Heuristic: bytes done, URL known, no throughput → post-PUT finalize.
+    # Heuristic: bytes done + URL, bar frozen at ETA 0 → post-PUT finalize.
+    eta_raw = str(
+        live.get("eta") or upload_st.get("eta") or ""
+    ).strip().lower()
+    eta_done = eta_raw in ("", "0s", "0", "—", "-", "0 sec")
     if (
         isinstance(pct, (int, float))
         and float(pct) >= 99.5
         and youtube_url
-        and not speed_txt
+        and (not speed_txt or eta_done)
     ):
         return "байты залиты — ждём YouTube processing (duration / playlist)"
-    if temp_dir is None:
-        return ""
     return ""
 
 
@@ -5006,6 +5013,9 @@ def build_upload_panel(
     if not active:
         # Soft hint when part sits on disk waiting for resume.
         pending_note = ""
+        snap_wait = ""
+        if isinstance(queue_snap, dict):
+            snap_wait = str(queue_snap.get("wait_reason") or "").strip()
         if file_from_log or (diag_detail and diag_detail.get("percent") is not None):
             pct_hint = None
             if log_detail and isinstance(log_detail.get("percent"), (int, float)):
@@ -5018,8 +5028,12 @@ def build_upload_panel(
                     f"ожидание upload — {name} прерван @ {pct_hint:.0f}% "
                     "(resume при следующем upload-only)"
                 )
-        if pending_note:
+        if snap_wait:
+            idle_payload["detail"] = snap_wait
+            idle_payload["wait_reason"] = snap_wait
+        elif pending_note:
             idle_payload["detail"] = pending_note
+            idle_payload["wait_reason"] = pending_note
         elif upload_queue:
             names = ", ".join(str(q.get("part") or "") for q in upload_queue[:4])
             idle_payload["detail"] = (
