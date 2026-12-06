@@ -145,6 +145,7 @@ class AutopilotSupervisor:
         self.quit_event = threading.Event()
         self.stop_requested = False
         self.start_requested = False
+        self.restart_requested = False
         self.child: subprocess.Popen[str] | None = None
         self.diagnostic_child: subprocess.Popen[str] | None = None
         self._source: Path | None = None
@@ -171,7 +172,7 @@ class AutopilotSupervisor:
 
             phase = str(read_run_state(self.temp_dir).get("phase") or "")
             if phase in ("running", "restarting", "quitting"):
-                return "Импорт уже выполняется"
+                return "Импорт уже выполняется — используйте «Перезапуск»"
             if self.dashboard_only:
                 return "В режиме dashboard-only запуск недоступен"
             sd = find_sd_card()
@@ -179,6 +180,7 @@ class AutopilotSupervisor:
                 return "Нет SD-карты 70mai — вставьте флешку"
             self._source = sd
             self.stop_requested = False
+            self.restart_requested = False
             self.start_requested = True
             write_run_state(
                 self.temp_dir,
@@ -188,6 +190,37 @@ class AutopilotSupervisor:
                 sd_path=str(sd),
             )
             return "Запуск импорта…"
+        if action == "restart":
+            from publish_all_70mai import find_sd_card
+
+            if self.dashboard_only:
+                return "В режиме dashboard-only перезапуск недоступен"
+            if self.quit_event.is_set():
+                return "Autopilot завершается"
+            sd = find_sd_card()
+            if sd:
+                self._source = sd
+            self.stop_requested = False
+            self.restart_requested = True
+            self.start_requested = True
+            clear_control(self.temp_dir)
+            _terminate_pipeline(child_pid=self.child.pid if self.child else None)
+            freed = self._wipe_downloaded_for_restart(source=sd)
+            write_run_state(
+                self.temp_dir,
+                phase="restarting",
+                message=(
+                    "перезапуск: скачанные файлы удалены"
+                    + (f" ({freed})" if freed else "")
+                ),
+                stop_requested=False,
+                child_pid=None,
+                sd_path=str(sd) if sd else None,
+            )
+            return (
+                "Перезапуск: удалены скачанные файлы на хосте, "
+                "статус сброшен, конвейер стартует заново…"
+            )
         if action == "quit":
             phase = ""
             try:
@@ -207,6 +240,7 @@ class AutopilotSupervisor:
         if action == "stop":
             self.stop_requested = True
             self.start_requested = False
+            self.restart_requested = False
             write_command(self.temp_dir, "stop")
             _terminate_pipeline(child_pid=self.child.pid if self.child else None)
             write_run_state(
@@ -239,6 +273,65 @@ class AutopilotSupervisor:
             write_command(self.temp_dir, "repair")
             return "Repair запрошен"
         return f"Неизвестная команда: {action}"
+
+    def _wipe_downloaded_for_restart(self, *, source: Path | None) -> str:
+        """Delete host merges/compose and reset Dashboard status/caches."""
+        from import_70mai import format_file_size
+        from publish_70mai import wipe_host_workdir
+
+        freed = 0
+        try:
+            freed = wipe_host_workdir(
+                self.video_dir, self.temp_dir, types=self.types
+            )
+        except Exception as exc:
+            print(f"WARNING: wipe on restart failed: {exc}", file=sys.stderr)
+
+        try:
+            from publish_state import clear_host_card_cache, get_or_create_card_id
+
+            if source is not None:
+                card_id = get_or_create_card_id(source, create=False)
+                clear_host_card_cache(
+                    self.temp_dir, source, card_id=card_id
+                )
+        except Exception as exc:
+            print(f"WARNING: clear host cache failed: {exc}", file=sys.stderr)
+
+        try:
+            from autopilot_dashboard import write_status
+
+            write_status(
+                self.temp_dir,
+                record_type=self.types[0] if self.types else "Normal",
+                chunk_index=0,
+                trip_index=0,
+                phase="import",
+                detail="перезапуск — скачанные файлы удалены, ждём новый import",
+                percent=0.0,
+            )
+        except Exception:
+            pass
+
+        try:
+            from autopilot_file_map import clear_file_map_cache
+
+            clear_file_map_cache()
+        except Exception:
+            pass
+        try:
+            from autopilot_sd_table import clear_sd_table_cache
+
+            clear_sd_table_cache()
+        except Exception:
+            pass
+
+        try:
+            clear_deferred_for_run(self.temp_dir)
+        except Exception:
+            pass
+
+        return format_file_size(freed) if freed else ""
 
     def _spawn_publish_all(self) -> subprocess.Popen[str]:
         root = _root()
@@ -339,15 +432,37 @@ class AutopilotSupervisor:
                 if self.quit_event.is_set():
                     _terminate_pipeline(child_pid=self.child.pid)
                     return last_exit
+                if self.restart_requested:
+                    _terminate_pipeline(child_pid=self.child.pid if self.child else None)
+                    self.restart_requested = False
+                    self.stop_requested = False
+                    self.start_requested = False
+                    self.child = None
+                    consume_control(self.temp_dir)
+                    clear_control(self.temp_dir)
+                    write_run_state(
+                        self.temp_dir,
+                        phase="restarting",
+                        message="перезапуск конвейера…",
+                        stop_requested=False,
+                        child_pid=None,
+                    )
+                    break
                 if self.stop_requested:
                     _terminate_pipeline(child_pid=self.child.pid)
                     return EXIT_USER_STOP
                 self._poll_child_control()
-                rc = self.child.poll()
+                rc = self.child.poll() if self.child else 0
                 if rc is not None:
                     last_exit = int(rc)
                     self.child = None
                     consume_control(self.temp_dir)
+                    if self.restart_requested or self.start_requested:
+                        self.restart_requested = False
+                        self.start_requested = False
+                        self.stop_requested = False
+                        clear_control(self.temp_dir)
+                        break
                     if self.stop_requested or last_exit == EXIT_USER_STOP:
                         write_run_state(
                             self.temp_dir,
@@ -435,8 +550,9 @@ class AutopilotSupervisor:
         url = server.url
 
         while not self.quit_event.is_set():
-            if self.start_requested:
+            if self.start_requested or self.restart_requested:
                 self.start_requested = False
+                self.restart_requested = False
                 self.stop_requested = False
                 return True
 

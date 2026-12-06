@@ -50,6 +50,7 @@ tail -f video/Output/.publish_tmp/publish_all.log
 | Кнопка | Действие |
 |--------|----------|
 | **Импорт** | Ручной старт прогона, когда флешка вставлена и фаза idle (`done` / `stopped` / `error`). Для новой карты перед import очищаются старые merge/compose на хосте. |
+| **Перезапуск** | Kill конвейера → удалить скачанные merge/compose на хосте → сброс статуса Dashboard → новый spawn. |
 | **Stop** | Конец **этого** прогона: kill пайплайна. Idle ждёт Quit / Импорт / новую флешку. State на SD не трогаем. |
 | **Skip** | Отложить **текущий Chunk** (Deferred Chunk): не compose/upload в этом прогоне, **не** `mark-uploaded`. Следующий Autopilot снова возьмёт Chunk. |
 | **Repair** | Существующий `--repair auto` по текущему сбою; если сбоя нет — no-op. |

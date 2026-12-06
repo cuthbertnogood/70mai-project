@@ -18,7 +18,9 @@ EXIT_USER_STOP = 3
 EXIT_SKIP_CHUNK = 4
 EXIT_REPAIR_RETRY = 5
 
-VALID_COMMANDS = frozenset({"stop", "skip", "repair", "quit", "profile", "start"})
+VALID_COMMANDS = frozenset(
+    {"stop", "skip", "repair", "quit", "profile", "start", "restart"}
+)
 
 
 def control_path(temp_dir: Path) -> Path:

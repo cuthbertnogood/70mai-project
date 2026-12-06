@@ -1041,6 +1041,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     button.stop { background: #c0392b; color: #fff; }
     button.start { background: #1e8449; color: #fff; }
     button.start.new { background: #148f77; box-shadow: 0 0 0 2px #58d68d; }
+    button.restart { background: #1a5276; color: #fff; }
     button.skip { background: #d68910; color: #111; }
     button.repair { background: #2874a6; color: #fff; }
     button.profile { background: #8e44ad; color: #fff; }
@@ -1074,6 +1075,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="sub" id="subtitle">Загрузка…</div>
   <div class="bar">
     <button class="start" id="btn-start">Импорт</button>
+    <button class="restart" id="btn-restart">Перезапуск</button>
     <button class="stop" id="btn-stop">Stop</button>
     <button class="skip" id="btn-skip">Skip chunk</button>
     <button class="repair" id="btn-repair">Repair</button>
@@ -1153,6 +1155,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       msg.textContent = j.message || (r.ok ? 'OK' : 'Ошибка');
     }
     document.getElementById('btn-start').onclick = () => send('start');
+    document.getElementById('btn-restart').onclick = () => send('restart');
     document.getElementById('btn-stop').onclick = () => send('stop');
     document.getElementById('btn-skip').onclick = () => send('skip');
     document.getElementById('btn-repair').onclick = () => send('repair');
@@ -1408,8 +1411,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const canControl = ['running','restarting','waiting_card'].includes(phase);
       const canStart = flash.present &&
         ['done','stopped','error'].includes(phase);
+      const canRestart = phase !== 'quitting';
       document.getElementById('btn-quit').disabled = !canQuit;
       startBtn.disabled = !canStart;
+      document.getElementById('btn-restart').disabled = !canRestart;
       document.getElementById('btn-stop').disabled = !canControl || phase === 'waiting_card';
       document.getElementById('btn-skip').disabled = !canControl || phase === 'waiting_card';
       document.getElementById('btn-repair').disabled = !canControl || phase === 'waiting_card';
