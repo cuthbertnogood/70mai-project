@@ -1060,10 +1060,11 @@ def main() -> int:
     parser.add_argument(
         "--min-free-gb",
         type=float,
-        default=20.0,
+        default=10.0,
         metavar="GB",
         help=(
-            "Disk reserve on the output volume (default: 20). "
+            "Disk reserve on the output volume (default: 10; "
+            "hot-reloaded from 70mai_runtime.json unless set on CLI). "
             "Import aborts if free space would breach it; "
             "compose waits/prunes then retries"
         ),
@@ -1112,6 +1113,10 @@ def main() -> int:
         args.profile = str(autopilot_settings(force=True).get("profile") or args.profile)
     if args.privacy is None:
         args.privacy = str(autopilot_settings(force=True).get("privacy") or "unlisted")
+    if "--min-free-gb" not in sys.argv:
+        live_free = autopilot_settings(force=True).get("min_free_gb")
+        if live_free is not None:
+            args.min_free_gb = float(live_free)
 
     from project_env import ensure_venv_python
 
@@ -1489,6 +1494,14 @@ def main() -> int:
                                     "import will still run if merges not ready"
                                 )
 
+                        # Disk reserve: JSON/web win unless CLI locked --min-free-gb.
+                        if "--min-free-gb" not in sys.argv:
+                            live_free = autopilot_settings(force=True).get(
+                                "min_free_gb"
+                            )
+                            if live_free is not None:
+                                args.min_free_gb = float(live_free)
+
                         if not args.skip_import:
                             merges_ok = (
                                 not force_import
@@ -1541,6 +1554,10 @@ def main() -> int:
                             live_privacy = autopilot_settings(force=True).get("privacy")
                             if live_privacy:
                                 args.privacy = str(live_privacy)
+                        if "--min-free-gb" not in sys.argv:
+                            live_free = autopilot_settings(force=True).get("min_free_gb")
+                            if live_free is not None:
+                                args.min_free_gb = float(live_free)
 
                         publish_cmd = [
                             python,

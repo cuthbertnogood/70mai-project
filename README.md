@@ -25,7 +25,7 @@ AUTOPILOT_AWAKE=0 ./scripts/autopilot.sh
 # Аргументы publish_all после --
 ./scripts/autopilot.sh -- --skip-import
 ./scripts/autopilot.sh -- --types Parking
-./scripts/autopilot.sh -- --profile youtube --min-free-gb 20
+./scripts/autopilot.sh -- --profile youtube --min-free-gb 10
 
 # Только UI на другом порту (конвейер не трогает; обычно не нужно —
 # правки lib/autopilot_web.py и соседних модулей hot-reload сам):
@@ -239,7 +239,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 | `--profile` | `youtube` | `balanced` / `draft` / `quality` / `hevc` / `youtube` (default в `70mai_runtime.json`) |
 | `--privacy` | `unlisted` | YouTube privacy: `unlisted` (default, комментарии OK) / `private` / `public` |
 | `--chunk-minutes` | `120` | Длина ролика (~мин) |
-| `--min-free-gb` | `20` | Резерв на SSD: **import/copy** — перед каждым SD→SSD файлом ждёт, пока merge освободит stage (ENOSPC → wait/retry; abort только если место не вернулось); **compose** — wait/prune/retry |
+| `--min-free-gb` | `10` | Резерв на SSD (также поле **Резерв GB** в веб-Dashboard, без рестарта). **import/copy** — ждёт, пока merge освободит stage; **compose** — wait/prune/retry. CLI `--min-free-gb` фиксирует значение до конца процесса |
 | `--prune-merged` | `after-compose` | Удалять 10‑мин склейки: `after-compose` / `after-upload` / `off`. После полной заливки автопилот ещё раз чистит merges + `.merge_stage` + compose tmp |
 | `--repair` | `auto` | Чинить короткий Parking/Event merge: `auto` / `diagnose` / `off` |
 | `--skip-import` | off | Только compose+upload (merge уже на диске) |
@@ -255,7 +255,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 
 ```bash
 cd /Users/cuthbert/work/cursor/70mai_project
-./scripts/autopilot.sh -- --profile youtube --min-free-gb 20
+./scripts/autopilot.sh -- --profile youtube --min-free-gb 10
 ```
 
 **Очистка SSD после успешного upload** (merges / `.merge_stage` / `part_*.mp4`; клипы на SD не трогает):

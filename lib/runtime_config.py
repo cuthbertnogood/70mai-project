@@ -41,7 +41,7 @@ DEFAULTS: dict[str, Any] = {
         "session_gap": 120.0,
         "import_merge_retry_max": 3,
         "import_merge_retry_delay_sec": 15.0,
-        "min_free_gb": 20.0,
+        "min_free_gb": 10.0,
         "profile": "youtube",
         "privacy": "unlisted",
         "prune_merged": "after-compose",
@@ -135,6 +135,33 @@ def autopilot_settings(*, force: bool = False) -> dict[str, Any]:
     section = dict(DEFAULTS["autopilot"])
     section.update(cfg.get("autopilot") or {})
     return section
+
+
+def update_autopilot_setting(key: str, value: Any) -> dict[str, Any]:
+    """Write one ``autopilot.*`` key to the live override JSON (hot-reload).
+
+    Uses ``video/Output/.publish_tmp/70mai_runtime.json`` so the tracked
+    project default file stays clean; import/publish re-read on next step.
+    """
+    if key not in DEFAULTS["autopilot"]:
+        raise KeyError(f"unknown autopilot setting: {key}")
+    path = OVERRIDE_CONFIG_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        existing: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                existing = _load_file(path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                existing = {}
+        section = dict(existing.get("autopilot") or {})
+        section[key] = value
+        existing["autopilot"] = section
+        path.write_text(
+            json.dumps(existing, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    return reload_runtime_config(force=True)
 
 
 def log_config_if_changed(log_fn, *, force: bool = False) -> dict[str, Any]:

@@ -55,6 +55,7 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertIn("summary", payload["pipeline"])
         self.assertIn("current", payload["pipeline"])
         self.assertIn("processing", payload)
+        self.assertIn("min_free_gb", payload["disk"])
 
     def test_build_pipeline_summary_from_filemap(self) -> None:
         filemap = {

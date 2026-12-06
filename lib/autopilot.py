@@ -231,10 +231,22 @@ class AutopilotSupervisor:
         self.diagnostic_child: subprocess.Popen[str] | None = None
         self._source: Path | None = None
         self._problem_watcher: threading.Thread | None = None
+        self._web_server: AutopilotWebServer | None = None
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         if not dashboard_only:
             clear_control(self.temp_dir)
             clear_deferred_for_run(self.temp_dir)
+
+    def _live_min_free_gb(self) -> float:
+        try:
+            from runtime_config import autopilot_settings
+
+            value = autopilot_settings(force=True).get("min_free_gb")
+            if value is not None:
+                return float(value)
+        except Exception:
+            pass
+        return float(self.min_free_gb)
 
     def _start_problem_log_watcher(self) -> None:
         """Background scan of work logs → problems.jsonl (independent of UI polls)."""
@@ -371,6 +383,28 @@ class AutopilotSupervisor:
         if action == "repair":
             write_command(self.temp_dir, "repair")
             return "Repair запрошен"
+        if action in ("min_free_gb", "min-free-gb"):
+            raw = data.get("min_free_gb", data.get("value"))
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                return "Резерв диска: укажите число GB"
+            if value < 0 or value > 500:
+                return "Резерв диска: допустимо 0…500 GB"
+            try:
+                from runtime_config import update_autopilot_setting
+
+                update_autopilot_setting("min_free_gb", value)
+            except Exception as exc:
+                return f"Не удалось сохранить резерв: {exc}"
+            self.min_free_gb = value
+            server = getattr(self, "_web_server", None)
+            if server is not None:
+                try:
+                    server.set_min_free_gb(value)
+                except Exception:
+                    pass
+            return f"Резерв диска: {value:g} GB (с следующего шага import/compose)"
         return f"Неизвестная команда: {action}"
 
     def _wipe_downloaded_for_restart(self, *, source: Path | None) -> str:
@@ -498,8 +532,6 @@ class AutopilotSupervisor:
             str(self.video_dir),
             "--types",
             *self.types,
-            "--min-free-gb",
-            str(self.min_free_gb),
             *self.publish_args,
         ]
         env = {**os.environ, "PYTHONUNBUFFERED": "1"}
@@ -658,11 +690,12 @@ class AutopilotSupervisor:
             temp_dir=self.temp_dir,
             video_dir=self.video_dir,
             types=self.types,
-            min_free_gb=self.min_free_gb,
+            min_free_gb=self._live_min_free_gb(),
             on_control=self.handle_control,
             quit_event=self.quit_event,
             manage_run_state=False,
         )
+        self._web_server = server
         try:
             server.start()
         except OSError as exc:
@@ -786,10 +819,11 @@ class AutopilotSupervisor:
             temp_dir=self.temp_dir,
             video_dir=self.video_dir,
             types=self.types,
-            min_free_gb=self.min_free_gb,
+            min_free_gb=self._live_min_free_gb(),
             on_control=self.handle_control,
             quit_event=self.quit_event,
         )
+        self._web_server = server
         try:
             server.start()
         except OSError as exc:
@@ -977,7 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_TYPES,
         choices=["Normal", "Event", "Parking"],
     )
-    parser.add_argument("--min-free-gb", type=float, default=20.0)
+    parser.add_argument("--min-free-gb", type=float, default=10.0)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument(
         "--dashboard-only",
@@ -1016,6 +1050,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         print("ERROR: Dashboard must bind to loopback only", file=sys.stderr)
         return 1
+
+    if "--min-free-gb" not in argv:
+        try:
+            from runtime_config import autopilot_settings
+
+            live_free = autopilot_settings(force=True).get("min_free_gb")
+            if live_free is not None:
+                args.min_free_gb = float(live_free)
+        except Exception:
+            pass
 
     if not args.dashboard_only and not args.no_takeover:
         takeover_previous_run()

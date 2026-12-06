@@ -17,7 +17,7 @@
     "session_gap": 120,
     "import_merge_retry_max": 3,
     "import_merge_retry_delay_sec": 15,
-    "min_free_gb": 20,
+    "min_free_gb": 10,
     "profile": "youtube",
     "privacy": "unlisted",
     "prune_merged": "after-compose",

@@ -883,6 +883,7 @@ def build_status_payload(
         },
         "disk": {
             "free_gb": round(free_disk_gb(Path(".")), 1),
+            "min_free_gb": _live_min_free_gb(min_free_gb),
             "video_total_gb": _format_gb(usage_total),
             "merged_gb": _format_gb(usage_merged),
             "composed_gb": _format_gb(usage_composed),
@@ -897,6 +898,18 @@ def build_status_payload(
         "processes": proc_payload,
         "pending_control": peek_control(temp_dir),
     }
+
+
+def _live_min_free_gb(fallback: float) -> float:
+    try:
+        from runtime_config import autopilot_settings
+
+        value = autopilot_settings(force=True).get("min_free_gb")
+        if value is not None:
+            return float(value)
+    except Exception:
+        pass
+    return float(fallback)
 
 
 def _dashboard_html_bytes() -> bytes:
@@ -1190,6 +1203,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .live-log { margin-top: 1rem; background: #1a2332; border-radius: 8px; padding: .75rem 1rem; font-size: .82rem; color: #a8d5a2; }
     a { color: #5dade2; }
     #msg { min-height: 1.2rem; color: #f8c471; margin-bottom: .5rem; }
+    .limit-ctl { display: inline-flex; align-items: center; gap: .35rem; margin-left: .5rem;
+      color: #8b9bb4; font-size: .85rem; }
+    .limit-ctl input { width: 4.2rem; background: #243044; color: #e7ecf3; border: 1px solid #3d5166;
+      border-radius: 4px; padding: .25rem .35rem; }
+    .limit-ctl button { background: #3d5166; color: #e7ecf3; border: 0; border-radius: 4px;
+      padding: .3rem .55rem; cursor: pointer; }
   </style>
 </head>
 <body>
@@ -1203,6 +1222,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <button class="repair" id="btn-repair">Repair</button>
     <button class="profile" id="btn-profile">Профилировать хост</button>
     <button class="quit" id="btn-quit">Quit</button>
+    <label class="limit-ctl" title="Резерв свободного места на SSD (hot-reload)">Резерв
+      <input type="number" id="min-free-gb" min="0" max="500" step="1" value="10" />
+      <span>GB</span>
+      <button type="button" id="btn-min-free">OK</button>
+    </label>
   </div>
   <div id="msg"></div>
   <section class="pipeline-panel current" id="pipeline-current-panel">
@@ -1271,13 +1295,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       quitting: 'Выход…',
     };
     let msgTimer = null;
-    async function send(action) {
+    async function send(action, extra) {
       msg.textContent = '…';
       if (msgTimer) clearTimeout(msgTimer);
       const r = await fetch('/api/control', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({action}),
+        body: JSON.stringify(Object.assign({action}, extra || {})),
       });
       const j = await r.json();
       msg.textContent = j.message || (r.ok ? 'OK' : 'Ошибка');
@@ -1291,6 +1315,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     document.getElementById('btn-repair').onclick = () => send('repair');
     document.getElementById('btn-profile').onclick = () => send('profile');
     document.getElementById('btn-quit').onclick = () => send('quit');
+    function applyMinFree() {
+      const el = document.getElementById('min-free-gb');
+      const v = Number(el.value);
+      if (!Number.isFinite(v)) { msg.textContent = 'Резерв: число GB'; return; }
+      send('min_free_gb', {min_free_gb: v});
+    }
+    document.getElementById('btn-min-free').onclick = applyMinFree;
+    document.getElementById('min-free-gb').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') applyMinFree();
+    });
     function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
     const bmStatusLabels = {
       oncard: 'на карте',
@@ -1565,6 +1599,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         ['Ролики', `${data.summary.chunks_done}/${data.summary.chunk_total}`],
         ['Trips', `${data.summary.trips_done}/${data.summary.trip_total}`],
         ['Диск свободно', `${data.disk.free_gb} GB`],
+        ['Резерв', `${(data.disk && data.disk.min_free_gb != null) ? data.disk.min_free_gb : '—'} GB`],
         ['Деталь', live.detail || '—'],
         ['Диагностика', diagnostics.message || diagnostics.status || '—'],
         ['Последний этап', lastTrace ? `${lastTrace.stage} ${lastTrace.elapsed_sec || ''}s` : '—'],
@@ -1572,6 +1607,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       document.getElementById('cards').innerHTML = cards.map(([k,v]) =>
         `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(String(v))}</div></div>`
       ).join('');
+      const minFreeEl = document.getElementById('min-free-gb');
+      if (minFreeEl && document.activeElement !== minFreeEl &&
+          data.disk && data.disk.min_free_gb != null) {
+        minFreeEl.value = String(data.disk.min_free_gb);
+      }
       const tbody = document.getElementById('rows');
       tbody.innerHTML = (data.rows || []).map(r => {
         const yt = r.youtube_url ? `<a href="${esc(r.youtube_url)}" target="_blank">watch</a>` : '—';
@@ -1722,6 +1762,9 @@ class AutopilotWebServer:
 
     def set_source(self, source: Path | None) -> None:
         self._source = source
+
+    def set_min_free_gb(self, value: float) -> None:
+        self._min_free_gb = float(value)
 
     def start(self) -> None:
         outer = self
