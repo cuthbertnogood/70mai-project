@@ -1140,7 +1140,7 @@ def format_pipeline_legend(*, term_cols: int, compact: bool = False) -> list[str
         "── конвейер ──",
         "prefetch — фоновый import следующего ~2h ролика (SD→SSD) параллельно compose/upload текущего",
         "copy — копирование минутных клипов с SD на SSD; merge — склейка в ~10‑мин Front/Back MP4",
-        "compose — сборка вертикального 2‑cam ~2h MP4; upload — resumable заливка на YouTube",
+        "compose — 2‑cam trip MP4; concat — trip×N → один ролик; upload — resumable YouTube",
         "шапка YouTube M/N — ролики (~2h); (X/Y поездок) — сессии внутри; рM/N в таблице = тот же ролик M",
     ]
     out: list[str] = []

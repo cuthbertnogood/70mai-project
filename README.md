@@ -200,16 +200,17 @@ cd /Users/cuthbert/work/cursor/70mai_project
 
 ### Этапы в дашборде (конвейер)
 
-Один **ролик** (~2h, `рM/N`) проходит цепочку **по порядку**: import → compose → upload → следующий ролик.
+Один **ролик** (~2h, `рM/N`) проходит цепочку **по порядку**: import → compose → concat → upload → следующий ролик.
 
 | Этап | Что делает | Когда «► активно» |
 |------|------------|-------------------|
 | **copy** | Копирование минутных `.MP4` с флешки на SSD | `import_70mai` для текущего chunk |
 | **merge** | Concat ~10‑мин `NO_*.mp4` Front/Back на SSD | После copy в том же import-окне |
-| **compose** | 2‑cam vertical MP4 (~2h) из merged + black/silence sync | `publish_70mai` / ffmpeg encode |
-| **upload** | Resumable PUT на YouTube | После compose, до `upload OK` в state |
+| **compose** | 2‑cam vertical **trip** MP4 из merged + black/silence sync | `publish_70mai` / ffmpeg encode (по каждой поездке в ролике) |
+| **concat** | Склейка `trip_01…N.mp4` → один `part_NN.mp4` ролика | После всех trip encode; в логе `Concat N trip(s) → …` (1 trip = copy) |
+| **upload** | Resumable PUT на YouTube | После concat, до `upload OK` в state |
 
-**Маркеры:** `► активно` · `✓ готово` · `· ждёт`. На каждой карточке конвейера (**«Сейчас»** и **«Вся карта»**) — строка **файлы: вход N → выход M** (клипы → ~10‑мин merge Front+Back → trip MP4 → YouTube).
+**Маркеры:** `► активно` · `✓ готово` · `· ждёт`. На каждой карточке конвейера (**«Сейчас»** и **«Вся карта»**) — строка **файлы: вход N → выход M** (клипы → ~10‑мин merge → trip×N → ролик → YouTube).
 
 Для «Сейчас» число merge берётся из карты compose (если уже есть), иначе оценка `ceil(длительность/10 мин)×2` камеры; Event/Parking — 2 merge (Front+Back).
 

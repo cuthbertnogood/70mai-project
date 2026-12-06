@@ -167,19 +167,64 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertIn("р2/2", current["title"])
         by_id = {n["id"]: n for n in current["nodes"]}
         self.assertEqual(by_id["compose"]["state"], "active")
+        self.assertEqual(by_id["concat"]["state"], "wait")
         self.assertEqual(by_id["upload"]["state"], "wait")
         self.assertEqual(by_id["upload"]["passed"].get("clips", 0), 0)
         self.assertEqual(by_id["copy"]["state"], "done")
         self.assertEqual(by_id["merge"]["state"], "done")
-        # 80 Front clips · 3h → ceil(10800/600)=18 slots × 2 cam = 36 merges → 1 trip
+        # 80 Front clips · 3h → ceil(10800/600)=18 slots × 2 cam = 36 merges → 1 trip → 1 roll
         self.assertEqual(by_id["sd"]["files_in"], 80)
         self.assertEqual(by_id["sd"]["files_out"], 80)
         self.assertEqual(by_id["merge"]["files_in"], 80)
         self.assertEqual(by_id["merge"]["files_out"], 36)
         self.assertEqual(by_id["compose"]["files_in"], 36)
         self.assertEqual(by_id["compose"]["files_out"], 1)
+        self.assertEqual(by_id["concat"]["files_in"], 1)
+        self.assertEqual(by_id["concat"]["files_out"], 1)
         self.assertEqual(by_id["upload"]["files_in"], 1)
         self.assertEqual(by_id["upload"]["files_out"], 1)
+
+    def test_build_pipeline_current_concat_after_trips(self) -> None:
+        rows = [
+            {
+                "record_type": "Normal",
+                "chunk_index": 1,
+                "chunk_display_index": 1,
+                "chunk_total": 6,
+                "trip_index": 1,
+                "status": "composed",
+                "duration_sec": 1700,
+                "clip_count": 30,
+            },
+            {
+                "record_type": "Normal",
+                "chunk_index": 1,
+                "chunk_display_index": 1,
+                "chunk_total": 6,
+                "trip_index": 2,
+                "status": "composed",
+                "duration_sec": 7200,
+                "clip_count": 120,
+            },
+        ]
+        live = {
+            "phase": "compose",
+            "record_type": "Normal",
+            "chunk_index": 1,
+            "trip_index": 2,
+        }
+        current = build_pipeline_current(
+            rows=rows,
+            live=live,
+            processes=[{"role": "ffmpeg", "tip": "ffmpeg concat"}],
+        )
+        by_id = {n["id"]: n for n in current["nodes"]}
+        self.assertEqual(by_id["compose"]["state"], "done")
+        self.assertEqual(by_id["concat"]["state"], "active")
+        self.assertEqual(by_id["upload"]["state"], "wait")
+        self.assertEqual(by_id["concat"]["files_in"], 2)
+        self.assertEqual(by_id["concat"]["files_out"], 1)
+        self.assertIn("Concat 2", by_id["concat"]["detail"])
 
     def test_build_pipeline_payload_dual(self) -> None:
         filemap = {
@@ -221,9 +266,10 @@ class AutopilotWebTests(unittest.TestCase):
             processes=[],
             temp_dir=self.temp_dir,
         )
-        self.assertEqual(pipeline["summary"]["nodes"][4]["id"], "upload")
-        self.assertEqual(pipeline["summary"]["nodes"][4]["passed"]["clips"], 2)
-        self.assertEqual(pipeline["current"]["nodes"][4]["state"], "wait")
+        self.assertEqual(pipeline["summary"]["nodes"][4]["id"], "concat")
+        self.assertEqual(pipeline["summary"]["nodes"][5]["id"], "upload")
+        self.assertEqual(pipeline["summary"]["nodes"][5]["passed"]["clips"], 2)
+        self.assertEqual(pipeline["current"]["nodes"][5]["state"], "wait")
 
     def test_filemap_falls_back_to_find_sd_card(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -215,7 +215,9 @@ def build_pipeline_summary(
     merge_files = int((host.get("merged") or {}).get("files") or 0)
     youtube_total = int((host.get("youtube") or {}).get("total") or 0)
     compose_files = int((host.get("compose") or {}).get("files") or 0)
-    roll_files = max(youtube_total, compose_files)
+    roll_files = max(youtube_total, 0)
+    # Trip parts on disk if present; else ≈ one part per roll.
+    trip_files = max(compose_files, roll_files)
 
     nodes = [
         _pipeline_node(
@@ -266,14 +268,26 @@ def build_pipeline_summary(
         _pipeline_node(
             "compose",
             "compose",
-            "Вертикальный 2-cam ролик ~2h",
+            "Вертикальный 2-cam trip MP4",
             "merged → trip MP4",
             state=_summary_node_state(compose_passed_c, compose_remain_c),
             passed=_vol_from_clips_bytes(compose_passed_c, compose_passed_b),
             remaining=_vol_from_clips_bytes(compose_remain_c, compose_remain_b),
             on_disk=_volume_block(bytes_total=composed_bytes),
-            arrow_after="resumable PUT",
+            arrow_after="поездки → ролик",
             files_in=merge_files,
+            files_out=trip_files,
+        ),
+        _pipeline_node(
+            "concat",
+            "concat",
+            "Склейка trip-частей в один ролик",
+            "trip×N → part MP4",
+            state=_summary_node_state(upload_passed_c, upload_remain_c),
+            passed=_vol_from_clips_bytes(upload_passed_c, upload_passed_b),
+            remaining=_vol_from_clips_bytes(upload_remain_c, upload_remain_b),
+            arrow_after="resumable PUT",
+            files_in=trip_files,
             files_out=roll_files,
         ),
         _pipeline_node(
@@ -514,6 +528,24 @@ def _current_node_state(
     return "wait"
 
 
+def _ffmpeg_tips(processes: list[dict[str, Any]]) -> set[str]:
+    tips: set[str] = set()
+    for proc in processes:
+        if str(proc.get("role") or "") != "ffmpeg":
+            continue
+        tip = str(proc.get("tip") or "").lower()
+        if tip:
+            tips.add(tip)
+    return tips
+
+
+def _concat_detail(trip_count: int) -> str:
+    n = max(1, int(trip_count or 1))
+    if n == 1:
+        return "1 trip → part (copy)"
+    return f"Concat {n} trip(s) → part"
+
+
 def build_pipeline_current(
     *,
     rows: list[Any],
@@ -532,18 +564,34 @@ def build_pipeline_current(
     if phase == "import" or (not phase and proc_roles & {"import", "prefetch"}):
         phase = "import"
 
+    tips = _ffmpeg_tips(processes)
+    encoding = any("encode" in tip for tip in tips)
+    # During compose, ffmpeg ``-f concat`` is trip→roll (import uses phase=import).
+    concat_running = (not encoding) and any("concat" in tip for tip in tips)
+    trips_ready = bool(chunk_rows) and all(
+        str(_row_field(r, "status") or "") in ("composed", "done", "upload")
+        for r in chunk_rows
+    )
+    concat_now = phase == "compose" and (
+        concat_running or (trips_ready and not encoding)
+    )
+
     active: set[str] = set()
     done: set[str] = set()
     if phase == "import":
         active = {"copy", "merge"}
     elif phase == "compose":
         done = {"copy", "merge"}
-        active = {"compose"}
+        if concat_now:
+            done |= {"compose"}
+            active = {"concat"}
+        else:
+            active = {"compose"}
     elif phase == "upload":
-        done = {"copy", "merge", "compose"}
+        done = {"copy", "merge", "compose", "concat"}
         active = {"upload"}
     elif phase == "done":
-        done = {"copy", "merge", "compose", "upload"}
+        done = {"copy", "merge", "compose", "concat", "upload"}
 
     chunk_vol = _chunk_volume(chunk_rows)
     first = chunk_rows[0]
@@ -555,6 +603,7 @@ def build_pipeline_current(
     clip_count = sum(int(_row_field(r, "clip_count") or 0) for r in chunk_rows)
     duration_sec = sum(float(_row_field(r, "duration_sec") or 0.0) for r in chunk_rows)
     trip_out = max(1, len(chunk_rows)) if clip_count or duration_sec else 0
+    roll_out = 1 if trip_out else 0
     merge_out = int(merge_files) if merge_files and merge_files > 0 else _estimate_merge_files(
         record_type=record_type,
         duration_sec=duration_sec,
@@ -566,6 +615,8 @@ def build_pipeline_current(
     def _active_fields(stage: str) -> dict[str, str]:
         if stage not in active:
             return {"detail": "", "speed": "", "eta": ""}
+        if stage == "concat":
+            return {"detail": _concat_detail(trip_out), "speed": "", "eta": ""}
         detail = _live_stage_detail(live_dict, stage, temp_dir=temp_dir)
         speed, eta = _stage_speed_eta(live_dict, stage, temp_dir=temp_dir)
         return {"detail": detail, "speed": speed, "eta": eta}
@@ -573,6 +624,7 @@ def build_pipeline_current(
     copy_f = _active_fields("copy")
     merge_f = _active_fields("merge")
     compose_f = _active_fields("compose")
+    concat_f = _active_fields("concat")
     upload_f = _active_fields("upload")
 
     nodes = [
@@ -614,14 +666,26 @@ def build_pipeline_current(
         _pipeline_node(
             "compose",
             "compose",
-            "Вертикальный 2-cam ролик ~2h",
+            "Вертикальный 2-cam trip MP4",
             "merged → trip MP4",
             state=_current_node_state("compose", phase, active, done),
             passed=chunk_vol if "compose" in done else _volume_block(),
             detail=compose_f["detail"],
-            arrow_after="resumable PUT",
+            arrow_after="поездки → ролик",
             files_in=merge_out,
             files_out=trip_out,
+        ),
+        _pipeline_node(
+            "concat",
+            "concat",
+            "Склейка trip-частей в один ролик",
+            "trip×N → part MP4",
+            state=_current_node_state("concat", phase, active, done),
+            passed=chunk_vol if "concat" in done else _volume_block(),
+            detail=concat_f["detail"],
+            arrow_after="resumable PUT",
+            files_in=trip_out,
+            files_out=roll_out,
         ),
         _pipeline_node(
             "upload",
@@ -631,8 +695,8 @@ def build_pipeline_current(
             state=_current_node_state("upload", phase, active, done),
             passed=chunk_vol if "upload" in done else _volume_block(),
             detail=upload_f["detail"],
-            files_in=trip_out,
-            files_out=trip_out,
+            files_in=roll_out,
+            files_out=roll_out,
         ),
     ]
     # Attach speed/ETA onto active nodes for prominent UI.
@@ -640,7 +704,8 @@ def build_pipeline_current(
         (nodes[1], copy_f),
         (nodes[2], merge_f),
         (nodes[3], compose_f),
-        (nodes[4], upload_f),
+        (nodes[4], concat_f),
+        (nodes[5], upload_f),
     ):
         if fields["speed"]:
             node["speed"] = fields["speed"]
@@ -1222,12 +1287,14 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .pl-node.st-copy { border-color: #f5b041; }
     .pl-node.st-merge { border-color: #7fd1ff; }
     .pl-node.st-compose { border-color: #e59866; }
+    .pl-node.st-concat { border-color: #af7ac5; }
     .pl-node.st-upload { border-color: #58d68d; }
     .pl-node.active { box-shadow: 0 0 0 1px currentColor; }
     .pl-node.st-sd.active { border-color: #8b9bb4; color: #e7ecf3; }
     .pl-node.st-copy.active { border-color: #f5b041; color: #f5b041; }
     .pl-node.st-merge.active { border-color: #7fd1ff; color: #7fd1ff; }
     .pl-node.st-compose.active { border-color: #e59866; color: #e59866; }
+    .pl-node.st-concat.active { border-color: #af7ac5; color: #af7ac5; }
     .pl-node.st-upload.active { border-color: #58d68d; color: #58d68d; }
     .pl-node.done .pl-title::before { content: '✓ '; color: #58d68d; }
     .pl-node.active .pl-title::before { content: '► '; }
