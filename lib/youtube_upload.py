@@ -928,11 +928,14 @@ def verify_youtube_video_duration(
     token_path: Path = DEFAULT_TOKEN,
     max_wait_sec: float = 900.0,
     poll_sec: float = 20.0,
+    on_wait: Callable[[int, float, str], None] | None = None,
 ) -> float:
     """Fail upload if YouTube duration is shorter than expected (post-upload QA).
 
     Right after resumable upload finishes, YouTube often returns ``P0D`` until
     processing completes — poll until a real duration appears.
+    ``on_wait(attempt, sleep_sec, video_id)`` runs before each sleep so callers
+    can push a live dashboard reason (bytes are already at 100%).
     """
     if expected_sec <= 0:
         raise YouTubeUploadError(
@@ -957,6 +960,11 @@ def verify_youtube_video_duration(
                 f"(duration P0D) — https://youtu.be/{video_id}"
             )
         wait = min(float(poll_sec), remaining)
+        if on_wait is not None:
+            try:
+                on_wait(attempt, wait, video_id)
+            except Exception:
+                pass
         log(
             f"  YouTube processing… duration still 0s "
             f"(attempt {attempt}, retry in {wait:.0f}s) "
