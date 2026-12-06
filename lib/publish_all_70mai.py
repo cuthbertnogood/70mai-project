@@ -788,6 +788,7 @@ def write_upload_queue_snapshot(
     uploading: tuple[str, int] | None = None,
     mode: str = "parallel",
     max_pending_parts: int = PENDING_PARTS_MAX,
+    wait_reason: str = "",
 ) -> None:
     """Persist queue state for Dashboard (/api/status) without reloading the plan."""
     import json
@@ -800,6 +801,7 @@ def write_upload_queue_snapshot(
         "max_pending_parts": max_pending_parts,
         "queue": queue,
         "uploading": None,
+        "wait_reason": (wait_reason or "")[:160],
         "ts": time.time(),
     }
     if uploading:
@@ -808,6 +810,24 @@ def write_upload_queue_snapshot(
     path = upload_queue_snapshot_path(temp_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def patch_upload_queue_wait_reason(temp_dir: Path, reason: str) -> None:
+    """Update only ``wait_reason`` so prep-pause shows on the Upload panel."""
+    import json
+
+    data = read_upload_queue_snapshot(temp_dir) or {
+        "mode": "parallel",
+        "pending": 0,
+        "max_pending_parts": PENDING_PARTS_MAX,
+        "queue": [],
+        "uploading": None,
+    }
+    data["wait_reason"] = (reason or "")[:160]
+    data["ts"] = time.time()
+    path = upload_queue_snapshot_path(temp_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def read_upload_queue_snapshot(temp_dir: Path) -> dict[str, Any] | None:
@@ -914,12 +934,24 @@ def wait_while_upload_queue_full(
         except Exception:
             free = 0.0
         if pending < limit and (free >= min_free_gb or pending == 0):
+            try:
+                patch_upload_queue_wait_reason(temp_dir, "")
+            except Exception:
+                pass
             return 0
+        reason = (
+            f"prep ждёт upload: {pending}/{limit} part в очереди "
+            f"· disk {free:.1f} GB (need {min_free_gb:g})"
+        )
         log(
             f"[prep] pause: {pending} part(s) queued for YouTube "
             f"(max {limit}) · disk free "
             f"{free:.1f} GB (need {min_free_gb:g}) — waiting upload worker…"
         )
+        try:
+            patch_upload_queue_wait_reason(temp_dir, reason)
+        except Exception:
+            pass
         time.sleep(PREP_QUEUE_PAUSE_SEC)
 
 

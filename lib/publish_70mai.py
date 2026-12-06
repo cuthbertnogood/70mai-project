@@ -813,10 +813,16 @@ def upload_and_cleanup(
     upload_chunk_bytes: int | None = None,
     status_hook: Callable[[int, int, int], None] | None = None,
     on_video_id: Callable[[str], None] | None = None,
+    on_wait_status: Callable[[str, str], None] | None = None,
     expected_duration_sec: float | None = None,
     verify_youtube_duration: bool = True,
 ) -> tuple[str | None, str | None, int, float]:
-    """Upload, add to playlist, delete local file. Returns (video_id, playlist_id, freed_bytes, elapsed_sec)."""
+    """Upload, add to playlist, delete local file. Returns (video_id, playlist_id, freed_bytes, elapsed_sec).
+
+    ``on_wait_status(reason, video_id)`` is called after bytes hit 100% while
+    YouTube still processes the video (duration P0D) — keeps the dashboard from
+    looking hung at ETA 0s.
+    """
     if not path.is_file():
         raise YouTubeUploadError(f"Video not found: {path}")
 
@@ -851,15 +857,35 @@ def upload_and_cleanup(
     if on_video_id is not None:
         on_video_id(video_id)
 
+    if on_wait_status is not None:
+        try:
+            on_wait_status(
+                "байты залиты — ждём YouTube processing (duration)",
+                video_id,
+            )
+        except Exception:
+            pass
+
     if verify_youtube_duration:
         expected = expected_duration_sec
         if expected is None or expected <= 0:
             expected = probe_duration(path)
+
+        def _on_wait(attempt: int, wait: float, vid: str) -> None:
+            if on_wait_status is None:
+                return
+            on_wait_status(
+                f"YouTube processing… duration 0s "
+                f"(попытка {attempt}, через {wait:.0f}s)",
+                vid,
+            )
+
         verify_youtube_video_duration(
             video_id,
             expected,
             credentials_path=credentials,
             token_path=token,
+            on_wait=_on_wait if on_wait_status is not None else None,
         )
 
     elapsed = time.monotonic() - started
@@ -1718,6 +1744,21 @@ def publish_and_upload_trips(
                     )
                     state_store.save(state)
 
+            def wait_status(reason: str, video_id: str) -> None:
+                write_status(
+                    temp_dir,
+                    record_type=record_type,
+                    chunk_index=chunk.index,
+                    trip_index=trip_idx,
+                    phase="upload",
+                    detail=reason[:120],
+                    percent=100.0,
+                    reason=reason[:120],
+                    youtube_url=youtube_watch_url(video_id),
+                    eta="—",
+                    elapsed=format_duration(time.monotonic() - upload_t0),
+                )
+
             try:
                 video_id, new_playlist, freed, _elapsed = upload_and_cleanup(
                     part_path,
@@ -1736,6 +1777,7 @@ def publish_and_upload_trips(
                     upload_chunk_bytes=upload_chunk_bytes,
                     status_hook=status_hook,
                     on_video_id=persist_uploaded,
+                    on_wait_status=wait_status,
                 )
             except YouTubeUploadError as exc:
                 if isinstance(exc, OAuthReauthRequired) or oauth_needs_reauth(exc):
@@ -2431,6 +2473,21 @@ def main() -> None:
                         )
                         state_store.save(state)
 
+                def wait_status_chunk(reason: str, video_id: str) -> None:
+                    write_status(
+                        args.temp_dir,
+                        record_type=record_type,
+                        chunk_index=chunk.index,
+                        trip_index=1,
+                        phase="upload",
+                        detail=reason[:120],
+                        percent=100.0,
+                        reason=reason[:120],
+                        youtube_url=youtube_watch_url(video_id),
+                        eta="—",
+                        elapsed=format_duration(time.monotonic() - upload_t0),
+                    )
+
                 try:
                     video_id, new_playlist, freed, _elapsed = upload_and_cleanup(
                         output,
@@ -2449,6 +2506,7 @@ def main() -> None:
                         upload_chunk_bytes=upload_chunk_bytes,
                         status_hook=status_hook,
                         on_video_id=persist_chunk_uploaded,
+                        on_wait_status=wait_status_chunk,
                     )
                 except YouTubeUploadError as exc:
                     log(f"  Upload failed: {exc}")

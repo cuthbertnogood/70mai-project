@@ -4753,6 +4753,52 @@ def _upload_panel_filemap(
     }
 
 
+def _resolve_upload_wait_reason(
+    *,
+    live: dict,
+    upload_st: dict,
+    queue_snap: dict | None,
+    pct: float | None,
+    youtube_url: str,
+    speed_txt: str,
+    temp_dir: Path | None,
+    log_lines: list[str],
+) -> str:
+    """Human reason when upload looks idle/hung at 100% or prep pauses."""
+    reason = str(
+        live.get("reason") or upload_st.get("reason") or ""
+    ).strip()
+    if reason:
+        return reason[:160]
+    snap_reason = ""
+    if isinstance(queue_snap, dict):
+        snap_reason = str(queue_snap.get("wait_reason") or "").strip()
+    detail = str(live.get("detail") or upload_st.get("detail") or "").strip()
+    low_detail = detail.lower()
+    if "processing" in low_detail or "ждём youtube" in low_detail:
+        return detail[:160]
+    for line in reversed(log_lines[-8:]):
+        body = _split_log_ts(line)[1].strip() or line.strip()
+        low = body.lower()
+        if "youtube processing" in low:
+            return body[:160]
+        if "[prep] pause" in low or "waiting upload worker" in low:
+            return body[:160]
+    if snap_reason:
+        return snap_reason[:160]
+    # Heuristic: bytes done, URL known, no throughput → post-PUT finalize.
+    if (
+        isinstance(pct, (int, float))
+        and float(pct) >= 99.5
+        and youtube_url
+        and not speed_txt
+    ):
+        return "байты залиты — ждём YouTube processing (duration / playlist)"
+    if temp_dir is None:
+        return ""
+    return ""
+
+
 def build_upload_panel(
     *,
     temp_dir: Path | None,
@@ -5181,6 +5227,24 @@ def build_upload_panel(
             }
         )
 
+    wait_reason = _resolve_upload_wait_reason(
+        live=st,
+        upload_st=upload_st,
+        queue_snap=queue_snap if isinstance(queue_snap, dict) else None,
+        pct=pct,
+        youtube_url=youtube_url,
+        speed_txt=speed_txt,
+        temp_dir=temp_dir,
+        log_lines=log_lines,
+    )
+    if wait_reason:
+        rows_kv.insert(0, {"k": "Сейчас", "v": wait_reason})
+        # Keep head detail from looking like a frozen 100%/ETA 0s bar.
+        if not detail_line or (
+            isinstance(pct, (int, float)) and float(pct) >= 99.5
+        ):
+            detail_line = wait_reason
+
     return {
         "active": True,
         "phase": "oauth" if phase == "oauth" else "upload",
@@ -5196,6 +5260,7 @@ def build_upload_panel(
         "youtube_url": youtube_url,
         "detail": detail_line or short or "",
         "short": short,
+        "wait_reason": wait_reason,
         "meta": meta,
         "process": proc_info,
         "log_lines": log_lines,
