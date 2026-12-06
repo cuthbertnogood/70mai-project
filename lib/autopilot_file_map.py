@@ -32,6 +32,50 @@ def clear_file_map_cache() -> None:
     _cache.clear()
 
 
+def seed_reset_file_map_cache(
+    source: Path | None,
+    types: list[str],
+    *,
+    video_dir: Path | None = None,
+    temp_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Put an empty «Вся карта» snapshot in cache until the next full rebuild."""
+    empty_host: dict[str, Any] = {
+        "present": False,
+        "copied": {"done": 0, "total": 0},
+        "merged": {"files": 0, "clips": 0},
+        "compose": {"files": 0, "bytes": 0, "size": "—"},
+        "youtube": {"done": 0, "total": 0},
+        "processing": {"count": 0, "phase": "", "label": "", "files": []},
+        "groups": [],
+        "compose_groups": [],
+        "total": 0,
+    }
+    payload: dict[str, Any] = {
+        "present": bool(source and Path(source).is_dir()),
+        "total": 0,
+        "counts": {
+            "oncard": 0,
+            "planned": 0,
+            "merged": 0,
+            "composed": 0,
+            "uploaded": 0,
+            "error": 0,
+        },
+        "groups": [],
+        "host": empty_host,
+        "resetting": True,
+        "path": str(source) if source else None,
+    }
+    if source is not None:
+        key = (
+            f"{Path(source).resolve()}:{','.join(types)}:"
+            f"{video_dir or ''}:{temp_dir or ''}"
+        )
+        _cache[key] = (time.monotonic(), payload)
+    return payload
+
+
 def peek_file_map_cache(
     source: Path | None,
     types: list[str],

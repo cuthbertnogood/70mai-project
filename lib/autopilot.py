@@ -200,26 +200,28 @@ class AutopilotSupervisor:
             sd = find_sd_card()
             if sd:
                 self._source = sd
+            # Kill + wipe only — import starts solely via «Импорт».
             self.stop_requested = False
+            self.start_requested = False
             self.restart_requested = True
-            self.start_requested = True
             clear_control(self.temp_dir)
             _terminate_pipeline(child_pid=self.child.pid if self.child else None)
             freed = self._wipe_downloaded_for_restart(source=sd)
             write_run_state(
                 self.temp_dir,
-                phase="restarting",
+                phase="stopped",
                 message=(
-                    "перезапуск: скачанные файлы удалены"
+                    "перезапуск: файлы и статус сброшены"
                     + (f" ({freed})" if freed else "")
+                    + " — нажмите «Импорт»"
                 ),
                 stop_requested=False,
                 child_pid=None,
                 sd_path=str(sd) if sd else None,
             )
             return (
-                "Перезапуск: удалены скачанные файлы на хосте, "
-                "статус сброшен, конвейер стартует заново…"
+                "Перезапуск: скачанные файлы удалены, «Вся карта» сброшена. "
+                "Нажмите «Импорт» для старта."
             )
         if action == "quit":
             phase = ""
@@ -275,7 +277,7 @@ class AutopilotSupervisor:
         return f"Неизвестная команда: {action}"
 
     def _wipe_downloaded_for_restart(self, *, source: Path | None) -> str:
-        """Delete host merges/compose and reset Dashboard status/caches."""
+        """Delete host merges/compose and reset Dashboard «Вся карта» status."""
         from import_70mai import format_file_size
         from publish_70mai import wipe_host_workdir
 
@@ -299,6 +301,17 @@ class AutopilotSupervisor:
             print(f"WARNING: clear host cache failed: {exc}", file=sys.stderr)
 
         try:
+            if source is not None:
+                from import_state import reset_sd_import_progress
+
+                reset_sd_import_progress(source, types=self.types)
+        except Exception as exc:
+            print(
+                f"WARNING: reset SD import progress failed: {exc}",
+                file=sys.stderr,
+            )
+
+        try:
             from autopilot_dashboard import write_status
 
             write_status(
@@ -307,16 +320,29 @@ class AutopilotSupervisor:
                 chunk_index=0,
                 trip_index=0,
                 phase="import",
-                detail="перезапуск — скачанные файлы удалены, ждём новый import",
+                detail="перезапуск — скачанные файлы удалены, «Вся карта» сброшена",
                 percent=0.0,
+                conveyors={
+                    "copy": {"active": False},
+                    "merge": {"active": False},
+                },
             )
         except Exception:
             pass
 
         try:
-            from autopilot_file_map import clear_file_map_cache
+            from autopilot_file_map import (
+                clear_file_map_cache,
+                seed_reset_file_map_cache,
+            )
 
             clear_file_map_cache()
+            seed_reset_file_map_cache(
+                source,
+                self.types,
+                video_dir=self.video_dir,
+                temp_dir=self.temp_dir,
+            )
         except Exception:
             pass
         try:
@@ -325,11 +351,35 @@ class AutopilotSupervisor:
             clear_sd_table_cache()
         except Exception:
             pass
+        try:
+            import autopilot_web as aw
+
+            aw._import_signature = None
+        except Exception:
+            pass
 
         try:
             clear_deferred_for_run(self.temp_dir)
         except Exception:
             pass
+
+        # Rebuild filemap in background so «Вся карта» fills with oncard clips.
+        if source is not None:
+            def _rebuild() -> None:
+                try:
+                    from autopilot_file_map import build_file_map_payload
+
+                    build_file_map_payload(
+                        source,
+                        self.types,
+                        video_dir=self.video_dir,
+                        temp_dir=self.temp_dir,
+                        ttl_sec=0,
+                    )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_rebuild, daemon=True).start()
 
         return format_file_size(freed) if freed else ""
 
@@ -442,12 +492,12 @@ class AutopilotSupervisor:
                     clear_control(self.temp_dir)
                     write_run_state(
                         self.temp_dir,
-                        phase="restarting",
-                        message="перезапуск конвейера…",
+                        phase="stopped",
+                        message="перезапуск — нажмите «Импорт»",
                         stop_requested=False,
                         child_pid=None,
                     )
-                    break
+                    return EXIT_USER_STOP
                 if self.stop_requested:
                     _terminate_pipeline(child_pid=self.child.pid)
                     return EXIT_USER_STOP
@@ -457,8 +507,20 @@ class AutopilotSupervisor:
                     last_exit = int(rc)
                     self.child = None
                     consume_control(self.temp_dir)
-                    if self.restart_requested or self.start_requested:
+                    if self.restart_requested:
                         self.restart_requested = False
+                        self.start_requested = False
+                        self.stop_requested = False
+                        clear_control(self.temp_dir)
+                        write_run_state(
+                            self.temp_dir,
+                            phase="stopped",
+                            message="перезапуск — нажмите «Импорт»",
+                            stop_requested=False,
+                            pipeline_exit=last_exit,
+                        )
+                        return EXIT_USER_STOP
+                    if self.start_requested:
                         self.start_requested = False
                         self.stop_requested = False
                         clear_control(self.temp_dir)
@@ -531,30 +593,36 @@ class AutopilotSupervisor:
             server.stop()
         return 0
 
-    def _idle_until_next_run(self, server: AutopilotWebServer, last_exit: int) -> bool:
-        """Wait for Quit, Start button, or a newly inserted SD card.
+    def _idle_until_next_run(
+        self, server: AutopilotWebServer, last_exit: int | None
+    ) -> bool:
+        """Wait for Quit or «Импорт» — never auto-starts the pipeline.
 
-        Returns True to spawn another pipeline run, False when quitting.
-        Auto-starts only when a **new** (unknown) card appears after absence —
-        known cards need the Import button.
+        New/unknown card: wipe host leftovers + reset Dashboard, then wait
+        for the Import button.
         """
-        from card_identity import is_new_sd_card
+        from card_identity import is_new_sd_card, read_card_id
         from publish_all_70mai import find_sd_card
 
         self.start_requested = False
+        self.restart_requested = False
         self.stop_requested = False
         clear_control(self.temp_dir)
         clear_deferred_for_run(self.temp_dir)
 
         saw_absent = find_sd_card() is None
+        wiped_card_id: str | None = None
         url = server.url
 
         while not self.quit_event.is_set():
-            if self.start_requested or self.restart_requested:
+            if self.start_requested:
                 self.start_requested = False
                 self.restart_requested = False
                 self.stop_requested = False
                 return True
+            # Restart from idle: already wiped in handle_control; stay idle.
+            if self.restart_requested:
+                self.restart_requested = False
 
             sd = find_sd_card()
             if sd:
@@ -562,9 +630,13 @@ class AutopilotSupervisor:
                 server.set_source(sd)
             else:
                 saw_absent = True
+                wiped_card_id = None
                 server.set_source(None)
 
-            if last_exit == EXIT_USER_STOP:
+            if last_exit is None:
+                phase = "waiting_card"
+                base = "ожидание"
+            elif last_exit == EXIT_USER_STOP:
                 phase = "stopped"
                 base = "остановлено"
             elif last_exit == 0:
@@ -576,25 +648,24 @@ class AutopilotSupervisor:
 
             if sd is None:
                 phase = "waiting_card"
-                msg = f"{base} — ожидание новой флешки (или Quit)"
+                msg = f"{base} — вставьте флешку, затем «Импорт»"
             else:
                 new_card = is_new_sd_card(sd, temp_dir=self.temp_dir)
-                if saw_absent and new_card:
-                    write_run_state(
-                        self.temp_dir,
-                        phase="restarting",
-                        message="новая флешка — автозапуск импорта",
-                        pipeline_exit=last_exit,
-                        sd_path=str(sd),
-                        dashboard_url=url,
-                        stop_requested=False,
+                card_id = read_card_id(sd)
+                if saw_absent and new_card and card_id and card_id != wiped_card_id:
+                    self._wipe_downloaded_for_restart(source=sd)
+                    wiped_card_id = card_id
+                    saw_absent = False
+                    msg = (
+                        "новая флешка — файлы на хосте очищены; "
+                        "нажмите «Импорт»"
                     )
-                    return True
-                status = "новая" if new_card else "известная"
-                msg = (
-                    f"{base} — флешка {status}; "
-                    "нажмите «Импорт» или Quit"
-                )
+                    phase = "stopped" if last_exit is not None else "waiting_card"
+                else:
+                    if sd is not None:
+                        saw_absent = False
+                    status = "новая" if new_card else "известная"
+                    msg = f"{base} — флешка {status}; нажмите «Импорт»"
 
             write_run_state(
                 self.temp_dir,
@@ -630,11 +701,15 @@ class AutopilotSupervisor:
         print(f"Autopilot Dashboard: {url}")
         if self.open_browser:
             _open_browser(url)
-        pipeline_exit = 0
+        pipeline_exit: int | None = None
         try:
+            # Import never auto-starts — wait for «Импорт» first.
             while not self.quit_event.is_set():
+                if not self._idle_until_next_run(server, pipeline_exit):
+                    break
                 self.start_requested = False
                 self.stop_requested = False
+                self.restart_requested = False
                 clear_control(self.temp_dir)
                 clear_deferred_for_run(self.temp_dir)
                 try:
@@ -644,15 +719,13 @@ class AutopilotSupervisor:
                         _terminate_pipeline(child_pid=self.child.pid)
                 if self.quit_event.is_set():
                     break
-                if not self._idle_until_next_run(server, pipeline_exit):
-                    break
         finally:
             if self.child and self.child.poll() is None:
                 _terminate_pipeline(child_pid=self.child.pid)
             if self.diagnostic_child and self.diagnostic_child.poll() is None:
                 self.diagnostic_child.terminate()
             server.stop()
-        return pipeline_exit
+        return int(pipeline_exit or 0)
 
 
 def main() -> int:

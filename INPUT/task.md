@@ -35,8 +35,8 @@ tail -f video/Output/.publish_tmp/publish_all.log
 | Старт | `./scripts/autopilot.sh` — HTTP на `127.0.0.1`, открытие браузера, URL в терминале |
 | Нет карты | Ждать 70mai SD без таймаута (как `--wait`); Dashboard: «ожидание карты» |
 | Прогон | Spawn `publish_all_70mai.py --wait --no-dashboard`; при crash — рестарт (как watchdog), **кроме Stop** |
-| Успех / ошибка / Stop | Dashboard остаётся в idle: Quit, кнопка **Импорт**, или автозапуск при **новой** флешке |
-| Новая флешка | Wipe host `video/Output` merges/compose → автозапуск import |
+| Старт / успех / Stop | Idle до кнопки **Импорт** (автозапуска нет) |
+| Новая флешка | Wipe host merges/compose + сброс «Вся карта» → ждать **Импорт** |
 | Quit | Процесс Autopilot завершается |
 
 ## Dashboard
@@ -49,8 +49,8 @@ tail -f video/Output/.publish_tmp/publish_all.log
 
 | Кнопка | Действие |
 |--------|----------|
-| **Импорт** | Ручной старт прогона, когда флешка вставлена и фаза idle (`done` / `stopped` / `error`). Для новой карты перед import очищаются старые merge/compose на хосте. |
-| **Перезапуск** | Kill конвейера → удалить скачанные merge/compose на хосте → сброс статуса Dashboard → новый spawn. |
+| **Импорт** | Единственный способ старта прогона (флешка вставлена). |
+| **Перезапуск** | Kill → wipe скачанных файлов → сброс «Вся карта» / статуса → ждать **Импорт**. |
 | **Stop** | Конец **этого** прогона: kill пайплайна. Idle ждёт Quit / Импорт / новую флешку. State на SD не трогаем. |
 | **Skip** | Отложить **текущий Chunk** (Deferred Chunk): не compose/upload в этом прогоне, **не** `mark-uploaded`. Следующий Autopilot снова возьмёт Chunk. |
 | **Repair** | Существующий `--repair auto` по текущему сбою; если сбоя нет — no-op. |

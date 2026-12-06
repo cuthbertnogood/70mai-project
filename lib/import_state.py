@@ -46,6 +46,81 @@ def local_import_state_path(temp_dir: Path, label: str) -> Path:
     return temp_dir / import_state_filename(label)
 
 
+def reset_sd_import_progress(
+    source: Path,
+    types: list[str] | None = None,
+) -> int:
+    """Clear merge/import progress on SD so Dashboard «Вся карта» starts at 0.
+
+    Keeps YouTube publish state and OAuth. Only empties import ledgers /
+    merge_outputs used for copy/merge progress.
+    """
+    source = source.resolve()
+    root = sd_import_dir(source)
+    if not root.is_dir():
+        return 0
+    cleared = 0
+    labels = list(types) if types else ["Normal", "Event", "Parking"]
+    for label in labels:
+        path = sd_import_state_path(source, label)
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        data["files"] = {}
+        data["merge_stats"] = {}
+        data["updated_at"] = _utc_now()
+        try:
+            path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            cleared += 1
+        except OSError:
+            continue
+
+    inv_path = sd_inventory_path(source)
+    if inv_path.is_file():
+        try:
+            inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            inv = None
+        if isinstance(inv, dict):
+            changed = False
+            for block in inv.get("folders") or inv.get("types") or []:
+                if not isinstance(block, dict):
+                    continue
+                if "merge_outputs" in block:
+                    block["merge_outputs"] = {}
+                    changed = True
+            for key, block in list(inv.items()):
+                if key in ("folders", "types", "updated_at", "clip_youtube"):
+                    continue
+                if isinstance(block, dict) and "merge_outputs" in block:
+                    block["merge_outputs"] = {}
+                    changed = True
+            if changed:
+                try:
+                    inv["updated_at"] = _utc_now()
+                    inv_path.write_text(
+                        json.dumps(inv, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                    cleared += 1
+                except OSError:
+                    pass
+    if cleared:
+        log(
+            f"Reset SD import progress under {root} "
+            f"({cleared} file(s)) — Dashboard copy/merge back to 0"
+        )
+    return cleared
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 

@@ -1144,8 +1144,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       error: 'Ошибка',
       quitting: 'Выход…',
     };
+    let msgTimer = null;
     async function send(action) {
       msg.textContent = '…';
+      if (msgTimer) clearTimeout(msgTimer);
       const r = await fetch('/api/control', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -1153,6 +1155,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       });
       const j = await r.json();
       msg.textContent = j.message || (r.ok ? 'OK' : 'Ошибка');
+      // Don't leave a stale control toast forever (e.g. old «конвейер стартует»).
+      msgTimer = setTimeout(() => { msg.textContent = ''; }, 8000);
     }
     document.getElementById('btn-start').onclick = () => send('start');
     document.getElementById('btn-restart').onclick = () => send('restart');
@@ -1410,7 +1414,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const canQuit = ['waiting_card','done','stopped','error'].includes(phase);
       const canControl = ['running','restarting','waiting_card'].includes(phase);
       const canStart = flash.present &&
-        ['done','stopped','error'].includes(phase);
+        ['waiting_card','done','stopped','error','restarting'].includes(phase);
       const canRestart = phase !== 'quitting';
       document.getElementById('btn-quit').disabled = !canQuit;
       startBtn.disabled = !canStart;
