@@ -17,11 +17,14 @@ if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
 from autopilot_dashboard import (  # noqa: E402
+    PipelineProc,
     apply_idle_done_status,
+    clear_stale_upload_status,
     idle_complete_message,
     is_idle_complete,
     parse_autopilot_finished,
     resolve_live_status,
+    upload_put_still_active,
     _format_pipeline_block,
     _status_is_stale,
 )
@@ -135,6 +138,87 @@ class DashboardIdleDoneTests(unittest.TestCase):
         )
         self.assertIn("Всё завершено", msg)
         self.assertIn("активных этапов нет", msg)
+
+    def test_clear_stale_upload_marks_done_when_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            temp = Path(tmp)
+            old = (datetime.now() - timedelta(hours=1)).isoformat(timespec="seconds")
+            (temp / "autopilot_status.json").write_text(
+                json.dumps(
+                    {
+                        "ts": old,
+                        "record_type": "Normal",
+                        "chunk_index": 2,
+                        "trip_index": 1,
+                        "phase": "upload",
+                        "percent": 100.0,
+                        "detail": "377.22 MB/377.22 MB · 4.8 MB/s",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st = json.loads((temp / "autopilot_status.json").read_text(encoding="utf-8"))
+            with patch(
+                "autopilot_dashboard.list_pipeline_processes", return_value=[]
+            ), patch(
+                "autopilot_dashboard._backfill_status_from_import_log",
+                return_value=False,
+            ), patch(
+                "autopilot_dashboard.infer_live_job_from_processes",
+                return_value=None,
+            ):
+                self.assertFalse(upload_put_still_active(temp, st, processes=[]))
+                fixed = clear_stale_upload_status(temp, st)
+            self.assertEqual((fixed or {}).get("phase"), "done")
+            disk = json.loads((temp / "autopilot_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk.get("phase"), "done")
+
+    def test_resolve_live_status_clears_ghost_upload_while_busy(self) -> None:
+        """Ghost upload@100% must not stick while next-chunk import runs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            temp = Path(tmp)
+            old = (datetime.now() - timedelta(hours=1)).isoformat(timespec="seconds")
+            (temp / "autopilot_status.json").write_text(
+                json.dumps(
+                    {
+                        "ts": old,
+                        "record_type": "Normal",
+                        "chunk_index": 2,
+                        "trip_index": 1,
+                        "phase": "upload",
+                        "percent": 100.0,
+                        "detail": "377.22 MB/377.22 MB · 4.8 MB/s",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            (temp / "publish_all.log").write_text(
+                f"{now}   [copy] START NO_20261109-105923_110818_F.mp4: 10 clips\n"
+                f"{now} Merge [██░░░░] 11/38 (28.9%) | new 0 skip 10 fail 1\n",
+                encoding="utf-8",
+            )
+            procs = [PipelineProc(42, 30, "import", "import_70mai.py")]
+            with patch(
+                "autopilot_dashboard.list_pipeline_processes", return_value=procs
+            ), patch(
+                "autopilot_dashboard.resolve_prefetch_import", return_value=None
+            ), patch(
+                "autopilot_dashboard.infer_live_job_from_processes",
+                return_value=None,
+            ), patch(
+                "autopilot_dashboard._import_progress_from_log",
+                return_value={
+                    "copy": "5/10 NO_…",
+                    "merge": "11/38",
+                    "merge_detail": "merging",
+                },
+            ):
+                st = resolve_live_status(temp)
+            self.assertIsNotNone(st)
+            assert st is not None
+            self.assertEqual(st.get("phase"), "import")
+            self.assertNotEqual(st.get("phase"), "upload")
 
 
 if __name__ == "__main__":

@@ -5078,22 +5078,7 @@ def build_upload_panel(
         # Ghost upload@100% in status.json must not stay active after PUT ended.
         upload_alive = upload_put_still_active(
             temp_dir, st, processes=procs
-        ) or (
-            # Tests / minimal fixtures: fresh mid-upload without temp_dir helpers.
-            temp_dir is None and phase in ("upload", "oauth")
         )
-        if (
-            upload_alive
-            and temp_dir is not None
-            and phase == "upload"
-            and not upload_only_proc
-            and not (
-                isinstance(queue_snap, dict) and queue_snap.get("uploading")
-            )
-            and not log_fresh
-            and _status_is_stale(st)
-        ):
-            upload_alive = False
     elif upload_only_proc and not ffmpeg_encode:
         # Prefetch import owns status.json (phase=import) while upload runs.
         upload_alive = True

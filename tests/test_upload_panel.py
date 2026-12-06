@@ -205,6 +205,32 @@ class UploadPanelTests(unittest.TestCase):
         self.assertEqual(panel["rows"], [])
         self.assertEqual(panel["filemap"]["files"], 0)
 
+    def test_build_upload_panel_ignores_ghost_100pct(self) -> None:
+        """Finished PUT left in status.json must not keep the panel active."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / ".publish_tmp"
+            root.mkdir()
+            old = datetime.now().replace(year=2020).isoformat(timespec="seconds")
+            live = {
+                "ts": old,
+                "phase": "upload",
+                "record_type": "Normal",
+                "chunk_index": 2,
+                "trip_index": 1,
+                "percent": 100.0,
+                "detail": "377.22 MB/377.22 MB · 4.8 MB/s",
+                "eta": "0s",
+            }
+            panel = build_upload_panel(
+                temp_dir=root,
+                live=live,
+                processes=[],
+                rows=[],
+                types=["Normal"],
+            )
+            self.assertFalse(panel["active"])
+            self.assertIsNone(panel["percent"])
+
     def test_upload_panel_shows_processing_wait_reason(self) -> None:
         """At 100% + URL the panel must explain post-PUT YouTube wait."""
         with tempfile.TemporaryDirectory() as tmp:
