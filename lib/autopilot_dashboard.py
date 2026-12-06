@@ -4352,6 +4352,219 @@ def _upload_diag_progress(temp_dir: Path | None) -> dict | None:
     }
 
 
+def _chunk_marked_uploaded_in_rows(
+    rows: list | None, record_type: str, chunk_index: int
+) -> bool:
+    if not rows:
+        return False
+    chunk_rows = [
+        r
+        for r in rows
+        if str(_row_field_safe(r, "record_type") or "") == record_type
+        and int(_row_field_safe(r, "chunk_index") or 0) == int(chunk_index)
+    ]
+    if not chunk_rows:
+        return False
+    return all(
+        str(_row_field_safe(r, "status") or "") in ("done", "uploaded")
+        for r in chunk_rows
+    )
+
+
+def discover_upload_queue_from_disk(
+    temp_dir: Path | None,
+    *,
+    types: list[str] | None,
+    rows: list | None,
+) -> list[dict[str, Any]]:
+    """Pending ``part_NN.mp4`` on SSD (dashboard without publish_all worker)."""
+    if temp_dir is None or not temp_dir.is_dir():
+        return []
+    try:
+        from import_70mai import format_file_size
+        from publish_paths import compose_part_path
+    except ImportError:
+        return []
+
+    type_list = list(types or ["Normal", "Event", "Parking"])
+    out: list[dict[str, Any]] = []
+    for rt in type_list:
+        for ci in range(1, 256):
+            part = compose_part_path(temp_dir, rt, ci)
+            if not part.is_file():
+                if ci > 32 and not (temp_dir / rt).is_dir():
+                    break
+                continue
+            try:
+                size_b = part.stat().st_size
+            except OSError:
+                continue
+            if size_b < 1_000_000:
+                continue
+            if _chunk_marked_uploaded_in_rows(rows, rt, ci):
+                continue
+            out.append(
+                {
+                    "record_type": rt,
+                    "chunk_index": ci,
+                    "part": part.name,
+                    "size": format_file_size(size_b) if size_b else "—",
+                    "path": str(part),
+                }
+            )
+    return out
+
+
+def build_upload_panel_flow(
+    *,
+    phase: str,
+    upload_alive: bool,
+    upload_queue: list[dict[str, Any]],
+    uploading_job: dict[str, Any] | None,
+    live: dict | None,
+) -> dict[str, Any]:
+    """Mini process diagram: queue → OAuth → PUT → YouTube (Upload panel)."""
+    st = live if isinstance(live, dict) else {}
+    qn = len(upload_queue)
+    up = uploading_job if isinstance(uploading_job, dict) else {}
+    up_rt = str(up.get("record_type") or st.get("record_type") or "").strip()
+    up_ci = int(up.get("chunk_index") or st.get("chunk_index") or 0)
+    title = "Upload worker"
+    if up_rt and up_ci:
+        title = f"{up_rt} part_{up_ci:02d}"
+    elif qn:
+        first = upload_queue[0]
+        title = f"очередь · {first.get('part')} ({qn})"
+
+    pct = st.get("percent")
+    pct_f = float(pct) if isinstance(pct, (int, float)) else None
+    detail_put = str(st.get("detail") or "").strip()
+    speed = st.get("speed")
+    speed_txt = ""
+    if isinstance(speed, (int, float)) and float(speed) > 0:
+        unit = str(st.get("speed_unit") or "MB/s")
+        speed_txt = f"{float(speed):.1f} {unit}"
+    eta = str(st.get("eta") or "").strip()
+
+    oauth_now = phase == "oauth"
+    put_now = upload_alive and phase in ("upload", "oauth") and not oauth_now
+    if upload_alive and phase == "oauth":
+        put_now = False
+
+    done_put = pct_f is not None and pct_f >= 99.5
+    publish_now = upload_alive and done_put
+
+    def _node(
+        node_id: str,
+        label: str,
+        purpose: str,
+        flow: str,
+        state: str,
+        *,
+        detail: str = "",
+        arrow: str = "",
+        files_n: int | None = None,
+        speed_n: str = "",
+        eta_n: str = "",
+    ) -> dict[str, Any]:
+        n: dict[str, Any] = {
+            "id": node_id,
+            "label": label,
+            "purpose": purpose,
+            "flow": flow,
+            "state": state,
+            "passed": {"clips": 0, "bytes": 0, "label": ""},
+        }
+        if detail:
+            n["detail"] = detail
+        if arrow:
+            n["arrow_after"] = arrow
+        if files_n is not None and files_n > 0:
+            n["files_in"] = files_n
+            n["files_out"] = files_n
+        if speed_n:
+            n["speed"] = speed_n
+        if eta_n:
+            n["eta"] = eta_n
+        return n
+
+    if not qn and not upload_alive:
+        return {"title": "Upload", "nodes": [], "idle": True}
+
+    queue_state = "active"
+    if put_now or oauth_now or publish_now:
+        queue_state = "done"
+    elif not qn:
+        queue_state = "wait"
+
+    oauth_state = "wait"
+    if oauth_now:
+        oauth_state = "active"
+    elif put_now or publish_now or done_put:
+        oauth_state = "done"
+
+    put_state = "wait"
+    if put_now:
+        put_state = "active"
+    elif publish_now or (done_put and not upload_alive):
+        put_state = "done"
+
+    pub_state = "wait"
+    if publish_now:
+        pub_state = "active"
+    elif not upload_alive and done_put:
+        pub_state = "done"
+
+    queue_detail = ""
+    if qn:
+        queue_detail = ", ".join(str(q.get("part") or "") for q in upload_queue[:4])
+        if qn > 4:
+            queue_detail += f" … (+{qn - 4})"
+
+    nodes = [
+        _node(
+            "queue",
+            "очередь",
+            "part MP4 на SSD",
+            f"{qn} файл(ов)" if qn else "—",
+            queue_state,
+            detail=queue_detail,
+            arrow="ждёт worker",
+            files_n=qn or None,
+        ),
+        _node(
+            "oauth",
+            "OAuth",
+            "токен YouTube",
+            "Google → API",
+            oauth_state,
+            arrow="resumable",
+        ),
+        _node(
+            "put",
+            "PUT",
+            "заливка 256 MB chunk",
+            "Mac → YouTube",
+            put_state,
+            detail=detail_put[:120] if put_now else "",
+            speed_n=speed_txt if put_now else "",
+            eta_n=eta if put_now else "",
+            arrow="metadata",
+            files_n=1 if (put_now or publish_now) else None,
+        ),
+        _node(
+            "yt",
+            "YouTube",
+            "playlist + title",
+            "publish API",
+            pub_state,
+            files_n=1 if pub_state == "done" else None,
+        ),
+    ]
+    idle = not upload_alive and qn == 0
+    return {"title": title, "nodes": nodes, "idle": idle}
+
+
 def _upload_panel_filemap(
     *,
     temp_dir: Path | None,
@@ -4359,8 +4572,10 @@ def _upload_panel_filemap(
     rows: list | None,
     types: list[str] | None,
     uploading: bool = False,
+    upload_queue: list[dict[str, Any]] | None = None,
+    uploading_job: dict[str, Any] | None = None,
 ) -> dict:
-    """Upload panel map: ``part_NN.mp4`` / ``trip_NN.mp4`` → YouTube."""
+    """Upload panel map: queued ``part_NN.mp4`` (+ active) → YouTube."""
     empty: dict = {
         "files": 0,
         "size": "—",
@@ -4375,102 +4590,163 @@ def _upload_panel_filemap(
         },
         "outputs": {"files": 0, "size": "—", "groups": [], "counts": {}},
     }
-    del rows, types  # reserved for future multi-file queues
+    del rows, types
     try:
         from import_70mai import format_file_size
     except ImportError:
         return empty
 
     live_dict = live if isinstance(live, dict) else {}
-    live_rt = str(live_dict.get("record_type") or "")
-    live_chunk = int(live_dict.get("chunk_index") or 0)
-    live_trip = int(live_dict.get("trip_index") or 0)
     pct = live_dict.get("percent")
     pct_f = float(pct) if isinstance(pct, (int, float)) else None
     file_hint = str(live_dict.get("upload_file") or "").strip()
+    up_job = uploading_job if isinstance(uploading_job, dict) else {}
 
-    path: Path | None = None
-    # Prefer explicit part_NN.mp4 from the upload log over a live compose trip.
-    if temp_dir is not None and file_hint:
-        for rt in ("Normal", "Event", "Parking"):
-            cand = temp_dir / rt / file_hint
+    items = list(upload_queue or [])
+    if not items and temp_dir is not None:
+        live_rt = str(live_dict.get("record_type") or "")
+        live_chunk = int(live_dict.get("chunk_index") or 0)
+        live_trip = int(live_dict.get("trip_index") or 0)
+        path: Path | None = None
+        if file_hint:
+            for rt in ("Normal", "Event", "Parking"):
+                cand = temp_dir / rt / file_hint
+                try:
+                    if cand.is_file() and cand.stat().st_size > 0:
+                        path = cand
+                        live_rt = live_rt or rt
+                        break
+                except OSError:
+                    continue
+        if path is None:
+            path = _resolve_upload_mp4(temp_dir, live_rt, live_chunk, live_trip)
+        if path is not None and path.is_file():
             try:
-                if cand.is_file() and cand.stat().st_size > 0:
-                    path = cand
-                    live_rt = live_rt or rt
-                    break
+                size_b = path.stat().st_size
             except OSError:
-                continue
-    if path is None:
-        path = _resolve_upload_mp4(temp_dir, live_rt, live_chunk, live_trip)
+                size_b = 0
+            m_part = re.match(r"part_(\d+)\.mp4$", path.name, re.I)
+            items = [
+                {
+                    "record_type": live_rt or "Normal",
+                    "chunk_index": int(m_part.group(1)) if m_part else live_chunk,
+                    "part": path.name,
+                    "size": format_file_size(size_b) if size_b else "—",
+                    "path": str(path),
+                }
+            ]
 
-    if path is None or not path.is_file():
+    if not items:
         return empty
 
-    try:
-        size_b = path.stat().st_size
-    except OSError:
-        size_b = 0
-    size_txt = format_file_size(size_b) if size_b else "—"
-    m_part = re.match(r"part_(\d+)\.mp4$", path.name, re.I)
-    m_trip = re.match(r"trip_(\d+)\.mp4$", path.name, re.I)
-    trip_n = int(m_trip.group(1)) if m_trip else (live_trip or 0)
-    chunk_n = int(m_part.group(1)) if m_part else live_chunk
-    work = "uploading" if uploading and (pct_f is None or pct_f < 99.5) else (
-        "done" if uploading else "source"
-    )
-    block = {
-        "n": path.name,
-        "t": f"р{chunk_n}" + (f" t{trip_n}" if trip_n else ""),
-        "s": size_txt,
-        "st": "uploaded" if work == "done" else "composed",
-        "active": bool(uploading),
-        "proc": "сейчас upload" if work == "uploading" else (
-            "почти готово" if work == "done" else ""
-        ),
-        "work": work,
-        "chunk": chunk_n,
-        "trip": trip_n or 1,
-    }
-    group = {
-        "record_type": live_rt or "Normal",
-        "camera": "2cam MP4",
-        "count": 1,
-        "blocks": [block],
-        "kind": "source",
-    }
-    yt_block = {
-        **block,
-        "st": "uploaded" if work == "done" else "composed",
-        "proc": "YouTube" if uploading else "",
-        "work": work,
-        "active": bool(uploading),
-    }
-    yt_group = {
-        "record_type": live_rt or "Normal",
-        "camera": "YouTube",
-        "count": 1,
-        "blocks": [yt_block],
-        "kind": "output",
-    }
-    counts = {str(block["st"]): 1}
+    def _is_active_item(it: dict[str, Any]) -> bool:
+        rt = str(it.get("record_type") or "")
+        ci = int(it.get("chunk_index") or 0)
+        if file_hint and str(it.get("part") or "") == file_hint:
+            return bool(uploading)
+        if up_job:
+            return (
+                rt == str(up_job.get("record_type") or "")
+                and ci == int(up_job.get("chunk_index") or 0)
+            )
+        return False
+
+    src_groups: list[dict[str, Any]] = []
+    yt_groups: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    current: list[str] = []
+    total_b = 0
+
+    by_rt: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        rt = str(it.get("record_type") or "Normal")
+        by_rt.setdefault(rt, []).append(it)
+
+    for rt, rt_items in by_rt.items():
+        src_blocks: list[dict[str, Any]] = []
+        yt_blocks: list[dict[str, Any]] = []
+        for it in sorted(rt_items, key=lambda x: int(x.get("chunk_index") or 0)):
+            name = str(it.get("part") or "")
+            ci = int(it.get("chunk_index") or 0)
+            size_txt = str(it.get("size") or "—")
+            active_item = _is_active_item(it)
+            if active_item and uploading:
+                if pct_f is None or pct_f < 99.5:
+                    work = "uploading"
+                else:
+                    work = "done"
+                current.append(name)
+            else:
+                work = "queued"
+            st = "uploaded" if work == "done" else "composed"
+            counts[st] = counts.get(st, 0) + 1
+            try:
+                pth = Path(str(it.get("path") or ""))
+                if pth.is_file():
+                    total_b += pth.stat().st_size
+            except OSError:
+                pass
+            block = {
+                "n": name,
+                "t": f"р{ci}",
+                "s": size_txt,
+                "st": st,
+                "active": active_item and work == "uploading",
+                "proc": (
+                    "сейчас upload"
+                    if work == "uploading"
+                    else ("в очереди" if work == "queued" else "")
+                ),
+                "work": work,
+                "chunk": ci,
+                "trip": 0,
+            }
+            src_blocks.append(block)
+            yt_blocks.append(
+                {
+                    **block,
+                    "proc": "YouTube" if work == "uploading" else "",
+                    "active": block["active"],
+                }
+            )
+        src_groups.append(
+            {
+                "record_type": rt,
+                "camera": "part MP4",
+                "count": len(src_blocks),
+                "blocks": src_blocks,
+                "kind": "source",
+            }
+        )
+        yt_groups.append(
+            {
+                "record_type": rt,
+                "camera": "YouTube",
+                "count": len(yt_blocks),
+                "blocks": yt_blocks,
+                "kind": "output",
+            }
+        )
+
+    size_total = format_file_size(total_b) if total_b else "—"
+    n_files = sum(len(g["blocks"]) for g in src_groups)
     sources = {
-        "files": 1,
-        "size": size_txt,
-        "groups": [group],
-        "counts": counts,
-        "current": [path.name] if uploading else [],
+        "files": n_files,
+        "size": size_total,
+        "groups": src_groups,
+        "counts": dict(counts),
+        "current": current,
     }
     outputs = {
-        "files": 1,
-        "size": size_txt,
-        "groups": [yt_group],
+        "files": n_files,
+        "size": size_total,
+        "groups": yt_groups,
         "counts": dict(counts),
     }
     return {
-        "files": 2,
-        "size": size_txt,
-        "groups": [group, yt_group],
+        "files": n_files * 2,
+        "size": size_total,
+        "groups": src_groups + yt_groups,
         "counts": counts,
         "sources": sources,
         "outputs": outputs,
@@ -4498,11 +4774,18 @@ def build_upload_panel(
             queue_snap = read_upload_queue_snapshot(temp_dir)
         except Exception:
             queue_snap = None
+    uploading_job = (
+        queue_snap.get("uploading") if isinstance(queue_snap, dict) else None
+    )
     upload_queue = (
         list(queue_snap.get("queue") or [])
         if isinstance(queue_snap, dict)
         else []
     )
+    if not upload_queue:
+        upload_queue = discover_upload_queue_from_disk(
+            temp_dir, types=types, rows=rows
+        )
     st = live if isinstance(live, dict) else {}
     phase = str(st.get("phase") or "")
     procs = processes or []
@@ -4636,12 +4919,21 @@ def build_upload_panel(
             idle_live["chunk_index"] = 0
         if not str(idle_live.get("record_type") or "").strip():
             idle_live["record_type"] = str(st.get("record_type") or "Normal")
+    flow = build_upload_panel_flow(
+        phase=phase,
+        upload_alive=upload_alive,
+        upload_queue=upload_queue,
+        uploading_job=uploading_job if isinstance(uploading_job, dict) else None,
+        live=upload_st if active else idle_live,
+    )
     filemap = _upload_panel_filemap(
         temp_dir=temp_dir,
         live=idle_live if not active else upload_st,
         rows=rows,
         types=types,
         uploading=upload_alive,
+        upload_queue=upload_queue,
+        uploading_job=uploading_job if isinstance(uploading_job, dict) else None,
     )
     idle_payload = {
         "active": False,
@@ -4663,6 +4955,7 @@ def build_upload_panel(
         "log_lines": [],
         "rows": [],
         "filemap": filemap,
+        "flow": flow,
     }
     if not active:
         # Soft hint when part sits on disk waiting for resume.
@@ -4689,8 +4982,7 @@ def build_upload_panel(
                 + " — фоновый worker зальёт ∥ prep"
             )
         idle_payload["upload_queue"] = upload_queue
-        if isinstance(queue_snap, dict) and queue_snap.get("uploading"):
-            idle_payload["uploading_job"] = queue_snap["uploading"]
+        idle_payload["uploading_job"] = uploading_job
         return idle_payload
 
     trip_idx = upload_st.get("trip_index")
@@ -4909,10 +5201,9 @@ def build_upload_panel(
         "log_lines": log_lines,
         "rows": rows_kv,
         "filemap": filemap,
+        "flow": flow,
         "upload_queue": upload_queue,
-        "uploading_job": (
-            queue_snap.get("uploading") if isinstance(queue_snap, dict) else None
-        ),
+        "uploading_job": uploading_job,
     }
 
 

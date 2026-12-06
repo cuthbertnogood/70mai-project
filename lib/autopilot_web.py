@@ -1457,6 +1457,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .upload-panel.idle { opacity: .7; border-color: #3d5166; }
     .upload-panel.stalled { border-color: #c0392b; }
     .upload-panel h2 { margin: 0 0 .55rem; color: #58d68d; }
+    .upload-flow-head { font-size: .85rem; color: #8b9bb4; margin-bottom: .35rem; }
+    .upload-panel-flow { margin-bottom: .75rem; }
+    .upload-panel-flow .pl-node { min-width: 6.5rem; }
     .upload-pct { font-size: 1.15rem; font-weight: 700; color: #58d68d; }
     .upload-rate { font-size: .82rem; color: #82e0aa; }
     .upload-bar { height: 8px; background: #243044; border-radius: 4px; overflow: hidden; margin-bottom: .65rem; }
@@ -1932,6 +1935,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       );
       legendItems.push(
         '<span class="st-src-uploading"><i class="bm-swatch"></i>сейчас upload</span>',
+        '<span class="st-src-queued"><i class="bm-swatch"></i>в очереди</span>',
         '<span class="st-src-done"><i class="bm-swatch"></i>готово</span>',
       );
       const srcN = sources.files || 0;
@@ -1945,8 +1949,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       }
       html += `<div id="upload-panel-map">`;
       if (srcGroups.length) {
-        html += '<div class="compose-map-head">Исходник (2cam trip MP4)</div>';
-        html += composeMapGroupsHtml(srcGroups.map(g => ({ ...g, kind: 'source' })), '2cam MP4');
+        const multiPart = srcGroups.some(g => (g.blocks || []).length > 1)
+          || srcGroups.length > 1;
+        const srcHead = multiPart
+          ? 'Очередь part MP4 на SSD (жёлтая рамка = сейчас upload)'
+          : 'Исходник (part / trip MP4)';
+        html += `<div class="compose-map-head">${esc(srcHead)}</div>`;
+        html += composeMapGroupsHtml(srcGroups.map(g => ({ ...g, kind: 'source' })), 'part MP4');
       }
       if (outGroups.length) {
         html += '<div class="compose-map-head">Назначение (YouTube)</div>';
@@ -1976,6 +1985,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         ? ('Upload · YouTube' + (p.stalled ? ' · STALL' : '') + (p.title ? ' — ' + p.title : ''))
         : 'Upload · YouTube';
       let html = '';
+      const flow = p.flow || {};
+      if (flow.nodes && flow.nodes.length) {
+        html += '<div class="upload-flow-head">Процесс upload</div>';
+        html += '<div class="pipeline-flow upload-panel-flow" id="upload-panel-flow"></div>';
+      }
       if (!active) {
         html = `<div class="compose-idle">${esc(p.detail || 'ожидание upload — когда YouTube стартует, здесь % · MB/s · ETA · title / privacy / quota')}</div>`;
       } else {
@@ -2011,18 +2025,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
             logs.map(esc).join('<br>') + '</div>';
         }
       }
-      const q = p.upload_queue || [];
-      if (q.length) {
-        html += '<div class="upload-queue"><strong>Очередь part MP4</strong><ul>' +
-          q.map(item => {
-            const part = esc(item.part || '');
-            const rt = esc(item.record_type || '');
-            const sz = esc(item.size || '');
-            return `<li>${part} · ${rt}${sz ? ' · ' + sz : ''}</li>`;
-          }).join('') + '</ul></div>';
-      }
       html += uploadFilemapHtml(p.filemap);
       body.innerHTML = html;
+      if (flow.nodes && flow.nodes.length) {
+        renderPipelineBlock(
+          document.getElementById('upload-panel-flow'),
+          null,
+          flow,
+          'current',
+        );
+      }
     }
     function renderBlockGroups(el, groups) {
       el.innerHTML = (groups || []).map(g => {

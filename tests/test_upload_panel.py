@@ -205,6 +205,42 @@ class UploadPanelTests(unittest.TestCase):
         self.assertEqual(panel["rows"], [])
         self.assertEqual(panel["filemap"]["files"], 0)
 
+    def test_upload_queue_and_flow_on_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            normal = root / "Normal"
+            normal.mkdir(parents=True)
+            (normal / "part_01.mp4").write_bytes(b"x" * 2_000_000)
+            (normal / "part_02.mp4").write_bytes(b"y" * 2_500_000)
+            rows = [
+                {
+                    "record_type": "Normal",
+                    "chunk_index": 1,
+                    "status": "composed",
+                    "trip_index": 1,
+                },
+                {
+                    "record_type": "Normal",
+                    "chunk_index": 2,
+                    "status": "composed",
+                    "trip_index": 1,
+                },
+            ]
+            panel = build_upload_panel(
+                temp_dir=root,
+                live={"phase": "compose", "record_type": "Normal", "chunk_index": 2},
+                processes=[],
+                rows=rows,
+                types=["Normal"],
+            )
+            self.assertEqual(len(panel["upload_queue"]), 2)
+            self.assertEqual(panel["filemap"]["sources"]["files"], 2)
+            blocks = panel["filemap"]["sources"]["groups"][0]["blocks"]
+            self.assertEqual({b["work"] for b in blocks}, {"queued"})
+            flow = panel["flow"]
+            self.assertGreaterEqual(len(flow["nodes"]), 3)
+            self.assertEqual(flow["nodes"][0]["id"], "queue")
+
 
 if __name__ == "__main__":
     unittest.main()

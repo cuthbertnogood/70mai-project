@@ -774,7 +774,8 @@ UPLOAD_QUEUE_SNAPSHOT = "upload_queue.json"
 
 
 def upload_queue_snapshot_path(temp_dir: Path) -> Path:
-    return temp_dir / ".publish_tmp" / UPLOAD_QUEUE_SNAPSHOT
+    # ``temp_dir`` is already ``video/Output/.publish_tmp`` (not its parent).
+    return temp_dir / UPLOAD_QUEUE_SNAPSHOT
 
 
 def write_upload_queue_snapshot(
@@ -812,6 +813,9 @@ def read_upload_queue_snapshot(temp_dir: Path) -> dict[str, Any] | None:
     import json
 
     path = upload_queue_snapshot_path(temp_dir)
+    legacy = temp_dir / ".publish_tmp" / UPLOAD_QUEUE_SNAPSHOT
+    if not path.is_file() and legacy.is_file():
+        path = legacy
     if not path.is_file():
         return None
     try:
