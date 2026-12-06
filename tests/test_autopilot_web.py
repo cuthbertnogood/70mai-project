@@ -127,7 +127,7 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertEqual(by_id["merge"]["files_out"], 4)
         self.assertEqual(by_id["merge"]["passed"]["files"], 4)
         self.assertEqual(by_id["merge"]["passed"]["clips"], 7)
-        # compose/concat/upload in trip/roll units from rows + youtube
+        # compose/concat/upload accumulate from completed «Сейчас» cycles
         self.assertEqual(by_id["compose"]["files_out"], 3)
         self.assertEqual(by_id["compose"]["passed"]["files"], 2)
         self.assertEqual(by_id["compose"]["remaining"]["files"], 1)
@@ -139,6 +139,89 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertEqual(by_id["upload"]["state"], "wait")
         self.assertEqual(by_id["sd"]["files_in"], 10)
         self.assertEqual(by_id["copy"]["files_in"], 10)
+        self.assertTrue(summary.get("accumulate"))
+        self.assertEqual(summary["totals"]["rolls_uploaded"], 1)
+        self.assertEqual(summary["totals"]["rolls_total"], 3)
+
+    def test_summary_accumulates_after_each_roll(self) -> None:
+        """After each finished «Сейчас» roll, upload/concat totals grow."""
+        filemap = {
+            "present": True,
+            "total": 20,
+            "groups": [
+                {"blocks": [{"st": "uploaded", "s": "1 MB"} for _ in range(10)]
+                 + [{"st": "merged", "s": "1 MB"} for _ in range(10)]}
+            ],
+            "host": {
+                "merged": {"files": 2, "clips": 20},
+                "youtube": {"done": 1, "total": 2},
+            },
+        }
+        rows_one = [
+            {
+                "record_type": "Normal",
+                "chunk_index": 1,
+                "status": "done",
+                "clip_count": 5,
+                "duration_sec": 600,
+            },
+            {
+                "record_type": "Normal",
+                "chunk_index": 1,
+                "status": "done",
+                "clip_count": 5,
+                "duration_sec": 600,
+            },
+            {
+                "record_type": "Normal",
+                "chunk_index": 2,
+                "status": "pending",
+                "clip_count": 5,
+                "duration_sec": 600,
+            },
+            {
+                "record_type": "Normal",
+                "chunk_index": 2,
+                "status": "pending",
+                "clip_count": 5,
+                "duration_sec": 600,
+            },
+        ]
+        s1 = build_pipeline_summary(
+            filemap=filemap,
+            usage={"merged": 10, "composed": 0, "total": 10},
+            rows=rows_one,
+        )
+        self.assertEqual(s1["totals"]["rolls_uploaded"], 1)
+        self.assertEqual(s1["totals"]["rolls_concat"], 1)
+        self.assertEqual(s1["totals"]["trips_done"], 2)
+
+        rows_two = list(rows_one)
+        for row in rows_two:
+            if row["chunk_index"] == 2:
+                row["status"] = "done"
+        filemap2 = {
+            **filemap,
+            "host": {
+                "merged": {"files": 0, "clips": 20},  # pruned after upload
+                "youtube": {"done": 2, "total": 2},
+            },
+            "groups": [
+                {"blocks": [{"st": "uploaded", "s": "1 MB"} for _ in range(20)]}
+            ],
+        }
+        s2 = build_pipeline_summary(
+            filemap=filemap2,
+            usage={"merged": 0, "composed": 0, "total": 0},
+            rows=rows_two,
+        )
+        self.assertEqual(s2["totals"]["rolls_uploaded"], 2)
+        self.assertEqual(s2["totals"]["rolls_concat"], 2)
+        self.assertEqual(s2["totals"]["trips_done"], 4)
+        # Cumulative merge count survives prune (not ephemeral on-disk 0).
+        self.assertGreaterEqual(s2["totals"]["merge_files_done"], 1)
+        self.assertEqual(s2["nodes"][5]["passed"]["chunks"], 2)
+        self.assertEqual(s2["nodes"][5]["state"], "done")
 
     def test_pipeline_summary_switches_to_live_import_immediately(self) -> None:
         summary = build_pipeline_summary(

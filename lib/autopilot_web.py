@@ -136,37 +136,69 @@ def _summary_plan_counts(
     *,
     youtube_total: int,
     youtube_done: int,
-) -> tuple[int, int, int, int]:
-    """Return (trip_total, trip_composed, roll_total, roll_concat_done)."""
+) -> dict[str, int]:
+    """Durable cumulative trip/roll progress (survives prune of temp MP4s)."""
     row_list = list(rows or [])
     trip_total = len(row_list)
     trip_composed = 0
+    trip_uploaded = 0
     by_chunk: dict[tuple[str, int], list[str]] = {}
     for row in row_list:
         st = str(_row_field(row, "status") or "")
         if st in ("composed", "upload", "done"):
             trip_composed += 1
+        if st == "done":
+            trip_uploaded += 1
         key = (
             str(_row_field(row, "record_type") or ""),
             int(_row_field(row, "chunk_index") or 0),
         )
         by_chunk.setdefault(key, []).append(st)
     roll_total = max(int(youtube_total or 0), len(by_chunk), 0)
+    empty = {
+        "trip_total": trip_total,
+        "trip_composed": trip_composed,
+        "trip_uploaded": trip_uploaded,
+        "roll_total": roll_total,
+        "roll_concat_done": 0,
+        "roll_uploaded": 0,
+    }
     if not by_chunk and roll_total <= 0:
-        return trip_total, trip_composed, 0, 0
+        return empty
     if not by_chunk:
-        # No rows yet — treat uploaded YouTube count as concat/upload progress.
-        return trip_total, trip_composed, roll_total, int(youtube_done or 0)
+        yt = int(youtube_done or 0)
+        empty["roll_concat_done"] = yt
+        empty["roll_uploaded"] = yt
+        if trip_total <= 0:
+            empty["trip_total"] = roll_total
+            empty["trip_composed"] = yt
+            empty["trip_uploaded"] = yt
+        return empty
     roll_concat_done = 0
+    roll_uploaded = 0
     for statuses in by_chunk.values():
-        if statuses and all(s in ("composed", "upload", "done") for s in statuses):
+        if not statuses:
+            continue
+        if all(s in ("composed", "upload", "done") for s in statuses):
             roll_concat_done += 1
-    # Uploaded rolls are past concat even if a row still says "composed".
-    roll_concat_done = max(roll_concat_done, int(youtube_done or 0))
+        if all(s == "done" for s in statuses):
+            roll_uploaded += 1
+    yt = int(youtube_done or 0)
+    # YouTube state is the durable upload ledger after a «Сейчас» cycle finishes.
+    roll_uploaded = max(roll_uploaded, yt)
+    roll_concat_done = max(roll_concat_done, roll_uploaded)
     if trip_total <= 0:
         trip_total = roll_total
         trip_composed = max(trip_composed, roll_concat_done)
-    return trip_total, trip_composed, roll_total, min(roll_concat_done, roll_total or roll_concat_done)
+        trip_uploaded = max(trip_uploaded, roll_uploaded)
+    return {
+        "trip_total": trip_total,
+        "trip_composed": trip_composed,
+        "trip_uploaded": trip_uploaded,
+        "roll_total": roll_total,
+        "roll_concat_done": min(roll_concat_done, roll_total or roll_concat_done),
+        "roll_uploaded": min(roll_uploaded, roll_total or roll_uploaded),
+    }
 
 
 def _pipeline_node(
@@ -216,7 +248,7 @@ def build_pipeline_summary(
     temp_dir: Path | None = None,
     rows: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Whole-card progress in each stage's own units (clips / merges / trips / rolls)."""
+    """Accumulate whole-card totals as each «Сейчас» cycle finishes (prune-safe)."""
     live = live if isinstance(live, dict) else {}
     processes = processes or []
     conveyors = live.get("conveyors")
@@ -251,9 +283,10 @@ def build_pipeline_summary(
         bytes_total = sum(int(by_status.get(s, {}).get("bytes") or 0) for s in statuses)
         return clips, bytes_total
 
+    # Durable clip ledger (status survives merge/compose prune).
     copied_c, copied_b = _clips_bytes(("merged", "composed", "uploaded"))
     pending_c, pending_b = _clips_bytes(("oncard", "planned"))
-    merged_clips_c, _merged_clips_b = _clips_bytes(("merged", "composed", "uploaded"))
+    merged_clips_c, merged_clips_b = _clips_bytes(("merged", "composed", "uploaded"))
 
     merged_bytes = int(usage.get("merged") or 0)
     composed_bytes = int(usage.get("composed") or 0)
@@ -262,14 +295,23 @@ def build_pipeline_summary(
     youtube_total = int((host.get("youtube") or {}).get("total") or 0)
     youtube_done = int((host.get("youtube") or {}).get("done") or 0)
     merge_planned = max(_estimate_card_merge_files(total_clips), merge_on_disk)
-    trip_total, trip_composed, roll_total, roll_concat_done = _summary_plan_counts(
+    # Cumulative merges produced from clips that passed merge — not ephemeral on-disk.
+    merge_files_done = min(
+        merge_planned,
+        max(_estimate_card_merge_files(merged_clips_c), merge_on_disk),
+    )
+    plan = _summary_plan_counts(
         rows, youtube_total=youtube_total, youtube_done=youtube_done
     )
-    if roll_total <= 0 and youtube_total > 0:
-        roll_total = youtube_total
-    upload_remain = max(roll_total - youtube_done, 0)
+    trip_total = int(plan["trip_total"])
+    trip_composed = int(plan["trip_composed"])
+    roll_total = int(plan["roll_total"]) or int(youtube_total or 0)
+    roll_concat_done = int(plan["roll_concat_done"])
+    roll_uploaded = int(plan["roll_uploaded"])
+    upload_remain = max(roll_total - roll_uploaded, 0)
     concat_remain = max(roll_total - roll_concat_done, 0)
     compose_remain = max(trip_total - trip_composed, 0)
+    trip_plan_out = max(trip_total, roll_total)
 
     nodes = [
         _pipeline_node(
@@ -312,8 +354,8 @@ def build_pipeline_summary(
             ),
             passed=_volume_block(
                 clips=merged_clips_c,
-                files=merge_on_disk,
-                bytes_total=merged_bytes,
+                files=merge_files_done,
+                bytes_total=merged_clips_b or merged_bytes,
             ),
             remaining=_vol_from_clips_bytes(pending_c, pending_b),
             on_disk=_volume_block(bytes_total=merged_bytes, files=merge_on_disk),
@@ -332,7 +374,7 @@ def build_pipeline_summary(
             on_disk=_volume_block(bytes_total=composed_bytes),
             arrow_after="поездки → ролик",
             files_in=merge_planned,
-            files_out=max(trip_total, roll_total),
+            files_out=trip_plan_out,
         ),
         _pipeline_node(
             "concat",
@@ -343,7 +385,7 @@ def build_pipeline_summary(
             passed=_volume_block(chunks=roll_concat_done),
             remaining=_volume_block(chunks=concat_remain),
             arrow_after="resumable PUT",
-            files_in=max(trip_total, roll_total),
+            files_in=trip_plan_out,
             files_out=roll_total,
         ),
         _pipeline_node(
@@ -351,8 +393,8 @@ def build_pipeline_summary(
             "upload",
             "Публикация на YouTube",
             "Mac → YouTube",
-            state=_summary_node_state(youtube_done, upload_remain),
-            passed=_volume_block(chunks=youtube_done),
+            state=_summary_node_state(roll_uploaded, upload_remain),
+            passed=_volume_block(chunks=roll_uploaded),
             remaining=_volume_block(chunks=upload_remain),
             files_in=roll_total,
             files_out=roll_total,
@@ -361,7 +403,23 @@ def build_pipeline_summary(
     if import_active:
         for node, stage in ((nodes[1], "copy"), (nodes[2], "merge")):
             node.update(_live_import_fields(stage))
-    return {"title": "Вся карта", "nodes": nodes, "counts": counts}
+    return {
+        "title": "Вся карта",
+        "nodes": nodes,
+        "counts": counts,
+        "accumulate": True,
+        "totals": {
+            "clips_done": copied_c,
+            "clips_total": total_clips,
+            "merge_files_done": merge_files_done,
+            "merge_files_total": merge_planned,
+            "trips_done": trip_composed,
+            "trips_total": trip_total,
+            "rolls_concat": roll_concat_done,
+            "rolls_uploaded": roll_uploaded,
+            "rolls_total": roll_total,
+        },
+    }
 
 
 def _resolve_current_phase(live: dict[str, Any], chunk_rows: list[Any]) -> str:
@@ -1629,7 +1687,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       el.innerHTML = block.nodes.map((node, idx) => {
         const st = node.state || 'wait';
         const filesIO = plFilesIO(node);
-        const passed = plVolLine('прошло', node.passed);
+        const passedLabel = mode === 'summary' ? 'итого' : 'прошло';
+        const passed = plVolLine(passedLabel, node.passed);
         const remaining = mode === 'summary' && node.remaining
           ? plVolLine('осталось', node.remaining) : '';
         const onDisk = plVolLine('на диске', node.on_disk);
