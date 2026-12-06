@@ -59,8 +59,13 @@ class ComposePanelTests(unittest.TestCase):
             back.mkdir(parents=True)
             trip_start = datetime(2026, 8, 14, 10, 0, 0)
             trip_end = trip_start + timedelta(hours=2)
+            # Encode @ 46m → cursor 10:46 → middle pair is «сейчас encode».
             (front / "NO_20260814-100000_101000_F.mp4").write_bytes(b"f" * 2048)
             (back / "NO_20260814-100000_101000_B.mp4").write_bytes(b"b" * 2048)
+            (front / "NO_20260814-104000_105000_F.mp4").write_bytes(b"f" * 2048)
+            (back / "NO_20260814-104000_105000_B.mp4").write_bytes(b"b" * 2048)
+            (front / "NO_20260814-110000_111000_F.mp4").write_bytes(b"f" * 2048)
+            (back / "NO_20260814-110000_111000_B.mp4").write_bytes(b"b" * 2048)
             # Outside trip window — must not appear as compose source.
             (front / "NO_20260814-130000_131000_F.mp4").write_bytes(b"z" * 512)
             trip_dir = root / "Normal" / "chunk_01"
@@ -133,22 +138,36 @@ class ComposePanelTests(unittest.TestCase):
             self.assertEqual(out_block["n"], "trip_01.mp4")
             self.assertTrue(out_block["active"])
             self.assertEqual(out_block["proc"], "compose")
-            self.assertEqual(fm["sources"]["files"], 2)
-            src_names = {
-                b["n"]
+            self.assertEqual(fm["sources"]["files"], 6)
+            by_name = {
+                b["n"]: b
                 for g in fm["sources"]["groups"]
                 for b in g["blocks"]
             }
             self.assertEqual(
-                src_names,
+                set(by_name),
                 {
                     "NO_20260814-100000_101000_F.mp4",
                     "NO_20260814-100000_101000_B.mp4",
+                    "NO_20260814-104000_105000_F.mp4",
+                    "NO_20260814-104000_105000_B.mp4",
+                    "NO_20260814-110000_111000_F.mp4",
+                    "NO_20260814-110000_111000_B.mp4",
                 },
             )
-            self.assertTrue(
-                all(b.get("active") for g in fm["sources"]["groups"] for b in g["blocks"])
+            self.assertEqual(by_name["NO_20260814-100000_101000_F.mp4"]["work"], "done")
+            self.assertEqual(by_name["NO_20260814-104000_105000_F.mp4"]["work"], "encoding")
+            self.assertEqual(by_name["NO_20260814-104000_105000_B.mp4"]["work"], "encoding")
+            self.assertTrue(by_name["NO_20260814-104000_105000_F.mp4"]["active"])
+            self.assertEqual(by_name["NO_20260814-110000_111000_F.mp4"]["work"], "queued")
+            self.assertEqual(
+                set(fm["sources"]["current"]),
+                {
+                    "NO_20260814-104000_105000_F.mp4",
+                    "NO_20260814-104000_105000_B.mp4",
+                },
             )
+            self.assertAlmostEqual(fm["sources"]["cursor_sec"] or 0, 46 * 60 + 7, delta=1)
 
     def test_build_compose_panel_idle(self) -> None:
         panel = build_compose_panel(

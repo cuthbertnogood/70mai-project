@@ -1131,6 +1131,17 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .compose-map { margin-top: .75rem; padding-top: .55rem; border-top: 1px solid #243044; }
     .compose-map-head { font-size: .78rem; color: #8b9bb4; margin-bottom: .35rem; }
     .compose-map .blockmap-legend { margin-bottom: .4rem; }
+    .compose-current { font-size: .82rem; color: #f8c471; margin: .35rem 0 .55rem; font-weight: 650; }
+    .bm-grid i.src-done { opacity: .45; }
+    .bm-grid i.src-queued { opacity: .7; outline: 1px dashed #566573; outline-offset: 0; }
+    .bm-grid i.src-encoding, .bm-grid i.processing.src-encoding {
+      box-shadow: 0 0 0 1px #0f1419, 0 0 0 2px #f8c471; position: relative; z-index: 1;
+    }
+    .blockmap-legend .st-src-done .bm-swatch { background: #7fd1ff; opacity: .45; }
+    .blockmap-legend .st-src-queued .bm-swatch { background: #4a5768; outline: 1px dashed #8b9bb4; }
+    .blockmap-legend .st-src-encoding .bm-swatch {
+      background: #e59866; box-shadow: 0 0 0 1px #0f1419, 0 0 0 2px #f8c471;
+    }
     .pipeline-flow { display: flex; align-items: stretch; gap: 0; overflow-x: auto; padding-bottom: .25rem; }
     .pl-node { flex: 1 1 0; min-width: 9.5rem; background: #243044; border-radius: 6px; padding: .55rem .65rem; border: 2px solid transparent; }
     .pl-node.st-sd { border-color: #4a5768; }
@@ -1449,11 +1460,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       return groups.map(g => {
         const cam = g.camera || defaultCam || '';
         const blocks = (g.blocks || []).map(b => {
-          const procLabel = b.proc || (b.active ? 'сейчас в работе' : '');
+          const work = b.work || (b.active ? 'encoding' : '');
+          const procLabel = b.proc || (b.active ? 'сейчас encode' : '');
           const proc = procLabel ? ` · ${procLabel}` : '';
-          const cls = `st-${esc(b.st)}${b.active ? ' processing' : ''}`;
+          const workCls = work ? ` src-${esc(work)}` : '';
+          const cls = `st-${esc(b.st)}${b.active ? ' processing' : ''}${workCls}`;
           const dataCam = g.kind === 'source' ? cam : 'compose';
-          return `<i class="${cls}" data-n="${esc(b.n)}" data-rt="${esc(g.record_type)}" data-cam="${esc(dataCam)}" title="${esc(b.n)} · ${esc(b.t)} · ${esc(b.s)} · ${esc(bmStatusLabels[b.st] || b.st)}${esc(proc)}"></i>`;
+          return `<i class="${cls}" data-n="${esc(b.n)}" data-rt="${esc(g.record_type)}" data-cam="${esc(dataCam)}" data-work="${esc(work)}" title="${esc(b.n)} · ${esc(b.t)} · ${esc(b.s)} · ${esc(bmStatusLabels[b.st] || b.st)}${esc(proc)}"></i>`;
         }).join('');
         const noun = g.count === 1 ? 'файл' : 'файлов';
         const kindLabel = g.kind === 'source' ? 'исходник' : (g.kind === 'output' ? 'итог' : '');
@@ -1466,25 +1479,33 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const sources = map.sources || {};
       const outputs = map.outputs || {};
       const srcGroups = sources.groups || [];
-      const outGroups = (outputs.groups || map.groups || []).map(g => ({
+      const outGroups = (outputs.groups || []).map(g => ({
         ...g,
-        kind: g.kind || 'output',
+        kind: 'output',
         camera: g.camera === 'compose' ? '2cam MP4' : (g.camera || '2cam MP4'),
       }));
       const counts = map.counts || {};
       const legendItems = bmStatusOrder.filter(k => counts[k]).map(k =>
         `<span class="st-${esc(k)}"><i class="bm-swatch"></i>${esc(bmStatusLabels[k] || k)} ${counts[k]}</span>`
       );
-      legendItems.push('<span class="st-processing"><i class="bm-swatch"></i>в работе / source</span>');
+      legendItems.push(
+        '<span class="st-src-encoding"><i class="bm-swatch"></i>сейчас encode</span>',
+        '<span class="st-src-done"><i class="bm-swatch"></i>готово</span>',
+        '<span class="st-src-queued"><i class="bm-swatch"></i>очередь</span>',
+      );
       const srcN = sources.files || 0;
-      const outN = outputs.files != null ? outputs.files : (map.files || 0);
+      const outN = outputs.files != null ? outputs.files : 0;
+      const current = sources.current || [];
       const head = `Карта compose · исходники ${esc(String(srcN))} · итог ${esc(String(outN))}` +
         (map.size && map.size !== '—' ? ` · ${esc(map.size)}` : '');
       let html = `<div class="compose-map"><div class="compose-map-head">${head}</div>`;
       html += `<div class="blockmap-legend">${legendItems.join('')}</div>`;
+      if (current.length) {
+        html += `<div class="compose-current">сейчас encode: ${esc(current.join(' + '))}</div>`;
+      }
       html += `<div id="compose-panel-map">`;
       if (srcGroups.length) {
-        html += '<div class="compose-map-head">Исходники (merged Front/Back)</div>';
+        html += '<div class="compose-map-head">Исходники (merged Front/Back) — жёлтая рамка = текущий кусок encode</div>';
         html += composeMapGroupsHtml(srcGroups.map(g => ({ ...g, kind: 'source' })), '');
       }
       if (outGroups.length) {
@@ -1565,7 +1586,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         const on = clipSet.has(key);
         el.classList.toggle('processing', on);
       });
-      document.querySelectorAll('#bm-host-groups .bm-grid i[data-n], #bm-compose-groups .bm-grid i[data-n], #compose-panel-map .bm-grid i[data-n]').forEach(el => {
+      // Host HDD + bottom compose map — not #compose-panel-map (playhead marks sources).
+      document.querySelectorAll('#bm-host-groups .bm-grid i[data-n], #bm-compose-groups .bm-grid i[data-n]').forEach(el => {
         const on = hostSet.has(el.dataset.n);
         el.classList.toggle('processing', on);
         if (on) {

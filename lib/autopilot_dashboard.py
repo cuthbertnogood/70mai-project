@@ -3604,16 +3604,70 @@ def _compose_output_size_txt(output_bytes: int | float | None) -> str:
     return f"{mb:.0f} MB"
 
 
+_COMPOSE_POS_CHUNK_RE = re.compile(
+    r"(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?",
+    re.I,
+)
+
+
+def _parse_compose_duration_sec(text: str | None) -> float | None:
+    """Parse ``2h 01m 19s`` / ``46m 07s`` / ``12s`` → seconds."""
+    if not text:
+        return None
+    raw = str(text).strip()
+    if not raw or raw in ("—", "-"):
+        return None
+    m = _COMPOSE_POS_CHUNK_RE.fullmatch(raw)
+    if not m:
+        return None
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2) or 0)
+    seconds = int(m.group(3) or 0)
+    if hours == 0 and minutes == 0 and seconds == 0 and not re.search(r"\d", raw):
+        return None
+    return float(hours * 3600 + minutes * 60 + seconds)
+
+
+def _compose_encode_cursor_sec(
+    *,
+    live: dict | None,
+    temp_dir: Path | None,
+    trip_duration_sec: float | None,
+) -> tuple[float | None, float | None]:
+    """Return (position_sec, total_sec) for the live encode playhead."""
+    st = live if isinstance(live, dict) else {}
+    log_detail = parse_compose_log_detail(temp_dir, since=_compose_log_since(st)) or {}
+    position = str(log_detail.get("position") or "").strip()
+    pos_sec: float | None = None
+    total_sec: float | None = None
+    if "/" in position:
+        left, right = position.split("/", 1)
+        pos_sec = _parse_compose_duration_sec(left.strip())
+        total_sec = _parse_compose_duration_sec(right.strip())
+    elif position:
+        pos_sec = _parse_compose_duration_sec(position)
+    if total_sec is None and isinstance(trip_duration_sec, (int, float)) and trip_duration_sec > 0:
+        total_sec = float(trip_duration_sec)
+    if pos_sec is None and isinstance(st.get("percent"), (int, float)) and total_sec:
+        pos_sec = max(0.0, min(total_sec, float(st["percent"]) / 100.0 * total_sec))
+    elif pos_sec is None and isinstance(log_detail.get("percent"), (int, float)) and total_sec:
+        pos_sec = max(
+            0.0, min(total_sec, float(log_detail["percent"]) / 100.0 * total_sec)
+        )
+    return pos_sec, total_sec
+
+
 def _compose_source_windows(
     live: dict | None,
     rows: list | None,
-) -> tuple[str, list[tuple]]:
-    """(record_type, trip windows) for merges feeding the active/selected compose."""
+) -> tuple[str, list[tuple], float | None]:
+    """(record_type, trip windows, trip_duration_sec) for active compose."""
     st = live if isinstance(live, dict) else {}
     record_type = str(st.get("record_type") or "")
     chunk_index = int(st.get("chunk_index") or 0)
     trip_index = int(st.get("trip_index") or 0)
     windows: list[tuple] = []
+    trip_dur: float | None = None
     for row in rows or []:
         rt = str(_row_field_safe(row, "record_type") or "")
         if record_type and rt != record_type:
@@ -3630,7 +3684,41 @@ def _compose_source_windows(
             windows.append((start, end))
             if not record_type:
                 record_type = rt
-    return record_type, windows
+            try:
+                dur = (end - start).total_seconds()
+                if dur > 0:
+                    trip_dur = (trip_dur or 0.0) + float(dur)
+            except Exception:
+                pass
+        dur_row = _row_field_safe(row, "duration_sec")
+        if trip_dur is None and isinstance(dur_row, (int, float)) and dur_row > 0:
+            trip_dur = float(dur_row)
+    return record_type, windows, trip_dur
+
+
+def _source_work_state(
+    *,
+    merge_start: object,
+    merge_end: object,
+    trip_start: object | None,
+    pos_sec: float | None,
+    encoding: bool,
+) -> tuple[bool, str, str]:
+    """Return (active, proc_label, work: encoding|done|queued|source)."""
+    if not encoding or pos_sec is None or trip_start is None:
+        return False, "в окне", "source"
+    try:
+        from datetime import timedelta
+
+        cursor = trip_start + timedelta(seconds=max(0.0, float(pos_sec)))
+        # merge_end from filename is exclusive-ish; keep a small pad.
+        if merge_end <= cursor:
+            return False, "готово", "done"
+        if merge_start <= cursor < merge_end:
+            return True, "сейчас encode", "encoding"
+        return False, "очередь", "queued"
+    except Exception:
+        return False, "в окне", "source"
 
 
 def _compose_panel_filemap(
@@ -3647,7 +3735,14 @@ def _compose_panel_filemap(
         "size": "—",
         "groups": [],
         "counts": {},
-        "sources": {"files": 0, "size": "—", "groups": [], "counts": {}},
+        "sources": {
+            "files": 0,
+            "size": "—",
+            "groups": [],
+            "counts": {},
+            "current": [],
+            "cursor_sec": None,
+        },
         "outputs": {"files": 0, "size": "—", "groups": [], "counts": {}},
     }
     type_list = list(types) if types else ["Normal", "Event", "Parking"]
@@ -3666,6 +3761,8 @@ def _compose_panel_filemap(
 
     live_dict = live if isinstance(live, dict) else {}
     row_list = rows or []
+    phase = str(live_dict.get("phase") or "")
+    encoding = phase in ("compose", "stall")
 
     # --- outputs: trip_*.mp4 ---
     out_files, out_bytes, out_groups = 0, 0, []
@@ -3695,22 +3792,30 @@ def _compose_panel_filemap(
     # --- sources: merged Front/Back for the compose window ---
     src_groups: list[dict] = []
     src_files = 0
-    src_bytes = 0
     src_counts: dict[str, int] = {}
+    current_names: list[str] = []
+    cursor_sec: float | None = None
     if video_dir is not None:
         try:
             composed = _composed_windows(
                 temp_dir, video_dir, None, type_list, rows=row_list
             )
             uploaded = _uploaded_windows(row_list)
-            all_merged_files, all_merged = _host_merged_groups(
+            _all_n, all_merged = _host_merged_groups(
                 video_dir,
                 type_list,
                 composed=composed,
                 uploaded=uploaded,
             )
-            focus_rt, windows = _compose_source_windows(live_dict, row_list)
-            # Prefer merges that feed the active roll; else show all on disk.
+            focus_rt, windows, trip_dur = _compose_source_windows(
+                live_dict, row_list
+            )
+            cursor_sec, _total = _compose_encode_cursor_sec(
+                live=live_dict,
+                temp_dir=temp_dir,
+                trip_duration_sec=trip_dur,
+            )
+            trip_start = windows[0][0] if windows else None
             for group in all_merged:
                 rt = str(group.get("record_type") or "")
                 if focus_rt and rt != focus_rt:
@@ -3718,33 +3823,39 @@ def _compose_panel_filemap(
                 blocks_out: list[dict] = []
                 for block in group.get("blocks") or []:
                     name = str(block.get("n") or "")
+                    merge_win = _merge_window(rt, name) if name else None
                     in_src = False
-                    if windows and name:
-                        window = _merge_window(rt, name)
-                        if window:
-                            mid = window[0] + (window[1] - window[0]) / 2
-                            in_src = _in_window(mid, windows)
-                    # When we have a focus window, keep only overlapping merges.
+                    if windows and merge_win:
+                        mid = merge_win[0] + (merge_win[1] - merge_win[0]) / 2
+                        in_src = _in_window(mid, windows)
                     if windows and not in_src:
                         continue
                     entry = dict(block)
-                    if in_src and str(live_dict.get("phase") or "") in (
-                        "compose",
-                        "stall",
-                        "",
-                    ):
-                        entry["active"] = True
-                        entry["proc"] = "source"
-                    elif in_src:
-                        entry["active"] = bool(entry.get("active"))
-                        entry["proc"] = entry.get("proc") or "source"
-                    # Approximate bytes from size label is hard; count files only.
+                    if merge_win:
+                        active, proc, work = _source_work_state(
+                            merge_start=merge_win[0],
+                            merge_end=merge_win[1],
+                            trip_start=trip_start,
+                            pos_sec=cursor_sec,
+                            encoding=encoding,
+                        )
+                        entry["active"] = active
+                        entry["proc"] = proc
+                        entry["work"] = work
+                        if active:
+                            current_names.append(name)
+                    else:
+                        entry["active"] = False
+                        entry["proc"] = "в окне"
+                        entry["work"] = "source"
                     blocks_out.append(entry)
                     src_files += 1
                     st = str(entry.get("st") or "")
                     if st:
                         src_counts[st] = src_counts.get(st, 0) + 1
                 if blocks_out:
+                    # Keep timeline order within camera.
+                    blocks_out.sort(key=lambda b: str(b.get("t") or "") + str(b.get("n") or ""))
                     src_groups.append(
                         {
                             "record_type": rt,
@@ -3754,25 +3865,25 @@ def _compose_panel_filemap(
                             "kind": "source",
                         }
                     )
-            del all_merged_files  # unused (filtered subset)
         except Exception:
             src_groups = []
+            current_names = []
+            cursor_sec = None
 
-    # Try to sum source bytes from block size strings is fragile — leave "—"/count.
     sources = {
         "files": src_files,
         "size": "—",
         "groups": src_groups,
         "counts": src_counts,
+        "current": current_names,
+        "cursor_sec": cursor_sec,
     }
 
-    # Combined counts for legend (sources + outputs).
     counts: dict[str, int] = {}
     for bucket in (src_counts, out_counts):
         for key, val in bucket.items():
             counts[key] = counts.get(key, 0) + val
 
-    # Flat groups: sources first, then outputs (tagged).
     combined: list[dict] = []
     for g in src_groups:
         combined.append({**g, "kind": "source"})
