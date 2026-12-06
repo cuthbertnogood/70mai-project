@@ -645,16 +645,19 @@ def _host_compose_groups(
             else:
                 status = "composed"
 
+            # Only the live trip — never paint every trip_*.mp4 in the chunk.
             active = False
             proc = ""
-            if live_phase == "compose" and live_rt == record_type and (
-                live_chunk == chunk_index
-            ) and (not live_trip or live_trip == trip_index):
+            same_trip = (
+                live_rt == record_type
+                and live_chunk == chunk_index
+                and live_trip > 0
+                and live_trip == trip_index
+            )
+            if live_phase == "compose" and same_trip:
                 active = True
                 proc = "compose"
-            elif live_phase in ("upload", "oauth", "stall") and live_rt == record_type and (
-                live_chunk == chunk_index
-            ) and (not live_trip or live_trip == trip_index):
+            elif live_phase in ("upload", "oauth", "stall") and same_trip:
                 active = True
                 proc = "upload"
 

@@ -259,21 +259,13 @@ def _row_is_live_overlay(
     st: dict | None,
     active_key: str | None,
 ) -> bool:
-    """True when this row should show live compose/upload (incl. whole chunk)."""
-    if not st:
+    """True when this row is the single live compose/upload/import trip."""
+    if not st or not active_key:
         return False
     phase = str(st.get("phase") or "")
     if phase not in LIVE_STATUS_PHASES:
         return False
-    if phase == "import":
-        return active_key is not None and row.key == active_key
-    if active_key and row.key == active_key:
-        return True
-    return (
-        row.record_type == st.get("record_type")
-        and row.chunk_index == int(st.get("chunk_index") or 0)
-        and phase in ("compose", "upload", "stall", "oauth")
-    )
+    return row.key == active_key
 
 
 def read_status(temp_dir: Path) -> dict | None:
@@ -1350,9 +1342,10 @@ def _local_path_priority(row: TripRow) -> tuple[int, int]:
         "compose": 1,
         "stall": 2,
         "import": 3,
-        "pending": 4,
-        "fail": 5,
-        "oauth": 6,
+        "composed": 4,
+        "pending": 5,
+        "fail": 6,
+        "oauth": 7,
     }
     return (phase_rank.get(row.status, 50), row.overall_index or 0)
 
@@ -3764,7 +3757,7 @@ def _compose_panel_filemap(
     phase = str(live_dict.get("phase") or "")
     encoding = phase in ("compose", "stall")
 
-    # --- outputs: trip_*.mp4 ---
+    # --- outputs: trip_*.mp4 (during encode: only the live trip, one 2cam file) ---
     out_files, out_bytes, out_groups = 0, 0, []
     if temp_dir is not None:
         try:
@@ -3776,6 +3769,32 @@ def _compose_panel_filemap(
             )
         except Exception:
             out_files, out_bytes, out_groups = 0, 0, []
+    live_trip = int(live_dict.get("trip_index") or 0)
+    live_rt = str(live_dict.get("record_type") or "")
+    live_chunk = int(live_dict.get("chunk_index") or 0)
+    if encoding and live_trip > 0 and live_rt and live_chunk > 0:
+        focused: list[dict] = []
+        focus_files = 0
+        for group in out_groups:
+            blocks = [
+                b
+                for b in (group.get("blocks") or [])
+                if int(b.get("chunk") or 0) == live_chunk
+                and int(b.get("trip") or 0) == live_trip
+            ]
+            if not blocks:
+                continue
+            focus_files += len(blocks)
+            focused.append({**group, "count": len(blocks), "blocks": blocks})
+        out_groups = focused
+        out_files = focus_files
+        try:
+            from publish_paths import resolve_compose_trip_path
+
+            p = resolve_compose_trip_path(temp_dir, live_rt, live_chunk, live_trip)
+            out_bytes = p.stat().st_size if p.is_file() else 0
+        except OSError:
+            out_bytes = 0
     out_counts: dict[str, int] = {}
     for group in out_groups:
         for block in group.get("blocks") or []:
@@ -5511,6 +5530,8 @@ def _stage_label(
         if percent is not None:
             return f"сборка F+B {percent:.0f}%"
         return "сборка F+B"
+    if status == "composed":
+        return "собрано"
     if status == "import":
         if detail:
             return detail
@@ -5755,7 +5776,7 @@ class Dashboard:
                     status = "done"
                 elif composed > 0:
                     disk = _fmt_gb(composed)
-                    status = "pending"
+                    status = "composed"
                 elif merged > 0:
                     disk = f"merged {_fmt_gb(merged)}"
                     status = "pending"
@@ -6020,15 +6041,7 @@ class Dashboard:
                     pct_f: float | None = float(pct)
                 else:
                     pct_f = None
-                if phase == "compose":
-                    chunk_pct = chunk_compose_percent(
-                        self.rows,
-                        self.temp_dir,
-                        st,
-                        video_dir=self.video_dir,
-                    )
-                    if chunk_pct is not None:
-                        pct_f = chunk_pct
+                # Row shows per-trip %; chunk-weighted % stays in the pipeline header.
                 if phase == "upload" and pct_f is None:
                     pct_f = _read_upload_percent(
                         self.temp_dir,
@@ -6080,9 +6093,12 @@ class Dashboard:
                 row.stalled = False
                 row.reason = saved_reason or "ошибка"
             else:
-                # Clear stale live overlay when another chunk/type is active.
+                # Clear stale live overlay when another trip is active.
                 if row.status in ("compose", "upload", "stall", "oauth", "import"):
                     row.status = "pending"
+                if composed > 0:
+                    row.status = "composed"
+                    row.disk = _fmt_gb(composed)
                 row.progress = _stage_label(row.status)
                 row.percent = None
                 row.stalled = False

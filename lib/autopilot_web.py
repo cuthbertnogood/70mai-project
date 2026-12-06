@@ -1317,10 +1317,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     th, td { text-align: left; padding: .35rem .5rem; border-bottom: 1px solid #243044; }
     th { color: #8b9bb4; font-weight: 600; }
     .phase-compose { color: #5dade2; }
+    .phase-composed { color: #e59866; }
     .phase-upload { color: #58d68d; }
     .phase-import { color: #f5b041; }
     .phase-done { color: #58d68d; }
-    .phase-stopped, .phase-error { color: #ec7063; }
+    .phase-pending { color: #8b9bb4; }
+    .phase-stopped, .phase-error, .phase-fail { color: #ec7063; }
     .failures { margin-top: .5rem; background: #1a2332; border-radius: 8px; padding: .75rem 1rem; font-size: .82rem; color: #f5b7b1; }
     .problems-log { margin-top: .5rem; background: #1a2332; border-radius: 8px; padding: .75rem 1rem; font-size: .82rem; color: #f8c471; }
     .problems-log .pa-meta { color: #8b9bb4; font-size: .75rem; margin: .35rem 0 .55rem; }

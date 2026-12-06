@@ -194,6 +194,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 - Parking: после 3× short — [i]gnore/[r]etry
 - битый клип на SD → **удаление** (история в `bad_clips.jsonl`); legacy `*.MP4.bad` чистятся при старте
 - compose % в шапке — **по ролику** (chunk), не сбрасывается на следующей поездке
+- таблица прогона: `compose` только у **активной** поездки; готовые без YouTube — `composed` / «собрано»; в панели Compose **итог** — один `trip_NN.mp4` текущего encode (не все файлы чанка)
 - Front+Back ≥98%; блок «процессы» — pid, uptime, merge_stage
 - правки экрана — `lib/autopilot_dashboard_view.py` (автоперезагрузка)
 

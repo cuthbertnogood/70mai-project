@@ -71,6 +71,9 @@ class ComposePanelTests(unittest.TestCase):
             trip_dir = root / "Normal" / "chunk_01"
             trip_dir.mkdir(parents=True)
             (trip_dir / "trip_01.mp4").write_bytes(b"x" * 4096)
+            # Sibling trip in the same roll — compose panel must not list it
+            # as a second «итог» while encoding trip_01.
+            (trip_dir / "trip_02.mp4").write_bytes(b"y" * 2048)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             (root / "publish_all.log").write_text(
                 f"{now} Encode: [████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░] "
@@ -134,7 +137,9 @@ class ComposePanelTests(unittest.TestCase):
             self.assertEqual(panel["process"]["pid"], 42)
             fm = panel["filemap"]
             self.assertEqual(fm["outputs"]["files"], 1)
-            out_block = fm["outputs"]["groups"][0]["blocks"][0]
+            out_blocks = fm["outputs"]["groups"][0]["blocks"]
+            self.assertEqual(len(out_blocks), 1)
+            out_block = out_blocks[0]
             self.assertEqual(out_block["n"], "trip_01.mp4")
             self.assertTrue(out_block["active"])
             self.assertEqual(out_block["proc"], "compose")
