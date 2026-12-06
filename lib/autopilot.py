@@ -29,8 +29,39 @@ DEFAULT_TEMP_DIR = Path("video/Output/.publish_tmp")
 DEFAULT_VIDEO_DIR = Path("video/Output")
 DEFAULT_TYPES = ["Normal", "Event", "Parking"]
 RESTART_SEC = 60
+HOT_RELOAD_RESUME_FILENAME = "autopilot_hot_reload_resume"
 _AUTOPILOT_CMD_RE = re.compile(r"(^|/)autopilot\.py(\s|$)")
 _PUBLISH_ALL_CMD_RE = re.compile(r"(^|/)publish_all_70mai\.py(\s|$)")
+
+# Outer supervisor respawns --worker when these change. Dashboard-only modules
+# (web/sd_table/file_map/…) stay on in-process hot-reload to avoid killing
+# a running import just to tweak the UI.
+_WORKER_RESTART_MODULES: tuple[str, ...] = (
+    "autopilot.py",
+    "publish_all_70mai.py",
+    "publish_70mai.py",
+    "import_70mai.py",
+    "compose_2cam_70mai.py",
+    "compose_70mai.py",
+    "youtube_upload.py",
+    "youtube_metadata.py",
+    "youtube_upload_diagnostics.py",
+    "plan_estimate.py",
+    "clip_timeline.py",
+    "pipeline_repair.py",
+    "publish_state.py",
+    "publish_paths.py",
+    "probe_cache.py",
+    "cleanup_uploaded_70mai.py",
+    "card_storage_stats.py",
+    "card_identity.py",
+    "runtime_config.py",
+    "import_state.py",
+    "gps_70mai.py",
+    "project_env.py",
+    "host_perf.py",
+    "autopilot_diagnostics.py",
+)
 
 
 def _root() -> Path:
@@ -44,11 +75,61 @@ def _open_browser(url: str) -> None:
         pass
 
 
+def hot_reload_resume_path(temp_dir: Path) -> Path:
+    return temp_dir / HOT_RELOAD_RESUME_FILENAME
+
+
+def mark_hot_reload_resume(temp_dir: Path) -> bool:
+    """If pipeline was running, ask the next worker to continue Import."""
+    from autopilot_control import read_run_state
+
+    phase = str(read_run_state(temp_dir).get("phase") or "")
+    if phase not in ("running", "restarting"):
+        return False
+    path = hot_reload_resume_path(temp_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("1\n", encoding="utf-8")
+        return True
+    except OSError as exc:
+        print(f"WARN: hot-reload resume marker: {exc}", flush=True)
+        return False
+
+
+def consume_hot_reload_resume(temp_dir: Path) -> bool:
+    path = hot_reload_resume_path(temp_dir)
+    try:
+        if not path.is_file():
+            return False
+        path.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _file_fingerprint(path: Path) -> tuple[int, int, int]:
+    try:
+        st = path.stat()
+        return (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
+    except OSError:
+        return (-1, -1, -1)
+
+
+def _worker_restart_watch_paths() -> list[Path]:
+    lib = Path(__file__).resolve().parent
+    return [lib / name for name in _WORKER_RESTART_MODULES]
+
+
 def _pids_matching(pattern: re.Pattern[str]) -> list[int]:
-    """Live python pids whose command matches (never this process)."""
+    """Live python pids whose command matches (never this process or its parent).
+
+    Excluding PPID keeps a ``--worker`` from killing the outer hot-reload
+    supervisor that spawned it.
+    """
     from publish_all_70mai import _ps_ax_lines
 
     me = os.getpid()
+    parent = os.getppid()
     pids: list[int] = []
     for line in _ps_ax_lines():
         parts = line.split(None, 1)
@@ -61,7 +142,7 @@ def _pids_matching(pattern: re.Pattern[str]) -> list[int]:
             pid = int(pid_s)
         except ValueError:
             continue
-        if pid != me:
+        if pid != me and pid != parent:
             pids.append(pid)
     return pids
 
@@ -720,8 +801,18 @@ class AutopilotSupervisor:
         if self.open_browser:
             _open_browser(url)
         pipeline_exit: int | None = None
+        # Outer hot-reload supervisor left a marker → continue Import.
+        if consume_hot_reload_resume(self.temp_dir):
+            from publish_all_70mai import find_sd_card
+
+            sd = find_sd_card()
+            if sd is not None:
+                self._source = sd
+                self.start_requested = True
+                print("[autopilot] hot-reload: продолжаю импорт", flush=True)
         try:
-            # Import never auto-starts — wait for «Импорт» first.
+            # Import never auto-starts — wait for «Импорт» first
+            # (unless hot-reload resume set start_requested above).
             while not self.quit_event.is_set():
                 if not self._idle_until_next_run(server, pipeline_exit):
                     break
@@ -746,7 +837,133 @@ class AutopilotSupervisor:
         return int(pipeline_exit or 0)
 
 
-def main() -> int:
+def _temp_dir_from_argv(argv: list[str]) -> Path:
+    for i, arg in enumerate(argv):
+        if arg == "--temp-dir" and i + 1 < len(argv):
+            return Path(argv[i + 1])
+    return DEFAULT_TEMP_DIR
+
+
+def _autopilot_supervisor(argv: list[str]) -> int:
+    """Long-lived parent: respawn --worker when supervisor/pipeline sources change."""
+    watch = [p.resolve() for p in _worker_restart_watch_paths()]
+    temp_dir = _temp_dir_from_argv(argv)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    # Strip flags that only the parent understands / injects.
+    forwarded = [
+        a
+        for a in argv[1:]
+        if a not in ("--worker", "--no-hot-reload")
+    ]
+    # Parent owns takeover once; workers must not kill this parent.
+    if "--no-takeover" not in forwarded and "--dashboard-only" not in forwarded:
+        takeover_previous_run()
+    if "--no-takeover" not in forwarded:
+        forwarded = ["--no-takeover", *forwarded]
+
+    script = str(Path(__file__).resolve())
+    child: subprocess.Popen | None = None
+    respawn = 0
+
+    def _stop_child() -> None:
+        nonlocal child
+        if child is None or child.poll() is not None:
+            child = None
+        else:
+            child.send_signal(signal.SIGTERM)
+            try:
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            child = None
+        # Belt-and-suspenders: orphan publish_all must not outlive the worker.
+        try:
+            _terminate_pipeline()
+        except Exception:
+            pass
+
+    def _on_signal(signum: int, _frame: object) -> None:
+        _stop_child()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    print(
+        "[autopilot] auto-reload: правки publish/import/compose/autopilot.py "
+        "— воркер перезапустится сам (UI — на лету без рестарта)",
+        flush=True,
+    )
+
+    while True:
+        fingerprints = {str(path): _file_fingerprint(path) for path in watch}
+        worker_argv = [sys.executable, script, "--worker", *forwarded]
+        if respawn > 0 and "--no-browser" not in worker_argv:
+            worker_argv.append("--no-browser")
+        child = subprocess.Popen(  # noqa: S603 — controlled argv
+            worker_argv,
+            cwd=str(_root()),
+        )
+        reload = False
+        changed_name = ""
+        while child.poll() is None:
+            time.sleep(0.5)
+            for path in watch:
+                key = str(path)
+                fp = _file_fingerprint(path)
+                if fp != fingerprints.get(key, (-1, -1, -1)):
+                    # Debounce editor multi-write (temp → rename).
+                    time.sleep(0.35)
+                    fingerprints = {
+                        str(p): _file_fingerprint(p) for p in watch
+                    }
+                    changed_name = path.name
+                    reload = True
+                    break
+            if reload:
+                resumed = mark_hot_reload_resume(temp_dir)
+                print(
+                    f"\n[autopilot] файл изменён ({changed_name}) — "
+                    f"перезапуск воркера"
+                    + (" + продолжение импорта" if resumed else "")
+                    + "…",
+                    flush=True,
+                )
+                _stop_child()
+                time.sleep(0.25)
+                break
+        else:
+            code = child.returncode if child is not None else 0
+            if code == 0:
+                return 0
+            print(
+                f"\n[autopilot] воркер упал (exit {code}) — "
+                "перезапуск через 1с…",
+                flush=True,
+            )
+            time.sleep(1.0)
+            respawn += 1
+            continue
+        respawn += 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+    # Outer parent watches pipeline/supervisor sources (unless disabled).
+    # Never wrap --help: takeover inside the parent would kill a live run.
+    if (
+        "--worker" not in argv
+        and "--no-hot-reload" not in argv
+        and "-h" not in argv
+        and "--help" not in argv
+    ):
+        return _autopilot_supervisor(argv)
+
     parser = argparse.ArgumentParser(
         description="Autopilot: SD → import → compose → YouTube (web Dashboard)",
     )
@@ -765,7 +982,7 @@ def main() -> int:
     parser.add_argument(
         "--dashboard-only",
         action="store_true",
-        help="Только веб-Dashboard (не запускать publish_all; для обновления UI при работающем прогоне)",
+        help="Только веб-Dashboard (не запускать publish_all)",
     )
     parser.add_argument(
         "--no-takeover",
@@ -773,11 +990,21 @@ def main() -> int:
         help="Не убивать процессы прошлого прогона при старте (по умолчанию убиваем)",
     )
     parser.add_argument(
+        "--worker",
+        action="store_true",
+        help=argparse.SUPPRESS,  # spawned by outer hot-reload supervisor
+    )
+    parser.add_argument(
+        "--no-hot-reload",
+        action="store_true",
+        help="Без внешнего auto-reload супервизора (один процесс)",
+    )
+    parser.add_argument(
         "publish_args",
         nargs=argparse.REMAINDER,
         help="Extra args passed to publish_all_70mai.py (after --)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv[1:])
     publish_args = list(args.publish_args)
     if publish_args and publish_args[0] == "--":
         publish_args = publish_args[1:]
@@ -804,6 +1031,17 @@ def main() -> int:
         publish_args=publish_args,
         dashboard_only=args.dashboard_only,
     )
+
+    def _worker_signal(signum: int, _frame: object) -> None:
+        print(f"[autopilot] signal {signum} — остановка воркера", flush=True)
+        sup.quit_event.set()
+        sup.stop_requested = True
+        if sup.child is not None and sup.child.poll() is None:
+            _terminate_pipeline(child_pid=sup.child.pid)
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _worker_signal)
+    signal.signal(signal.SIGINT, _worker_signal)
     return sup.run()
 
 
