@@ -139,6 +139,13 @@ class AutopilotWebTests(unittest.TestCase):
         self.assertEqual(by_id["upload"]["state"], "wait")
         self.assertEqual(by_id["sd"]["files_in"], 10)
         self.assertEqual(by_id["copy"]["files_in"], 10)
+        # 10 clips × 10 MB — суммарный размер на линии «файлы: вход/выход»
+        self.assertEqual(by_id["sd"]["bytes_in"], 10 * 10 * 1024 * 1024)
+        self.assertEqual(by_id["sd"]["size_in"], "104.9 MB")
+        self.assertEqual(by_id["merge"]["bytes_in"], by_id["sd"]["bytes_in"])
+        self.assertEqual(by_id["merge"]["bytes_out"], by_id["merge"]["bytes_in"])
+        self.assertGreater(by_id["compose"]["bytes_out"], 0)
+        self.assertEqual(by_id["upload"]["size_out"], by_id["compose"]["size_out"])
         self.assertTrue(summary.get("accumulate"))
         self.assertEqual(summary["totals"]["rolls_uploaded"], 1)
         self.assertEqual(summary["totals"]["rolls_total"], 3)
@@ -282,7 +289,12 @@ class AutopilotWebTests(unittest.TestCase):
             "percent": 42.0,
             "detail": "encode trip_01.mp4",
         }
-        current = build_pipeline_current(rows=rows, live=live, processes=[])
+        current = build_pipeline_current(
+            rows=rows,
+            live=live,
+            processes=[],
+            source_bytes=80 * 10 * 1024 * 1024,
+        )
         self.assertFalse(current["idle"])
         self.assertIn("р2/2", current["title"])
         by_id = {n["id"]: n for n in current["nodes"]}
@@ -295,14 +307,18 @@ class AutopilotWebTests(unittest.TestCase):
         # 80 Front clips · 3h → ceil(10800/600)=18 slots × 2 cam = 36 merges → 1 trip → 1 roll
         self.assertEqual(by_id["sd"]["files_in"], 80)
         self.assertEqual(by_id["sd"]["files_out"], 80)
+        self.assertEqual(by_id["sd"]["bytes_in"], 80 * 10 * 1024 * 1024)
         self.assertEqual(by_id["merge"]["files_in"], 80)
         self.assertEqual(by_id["merge"]["files_out"], 36)
+        self.assertEqual(by_id["merge"]["bytes_out"], by_id["sd"]["bytes_in"])
         self.assertEqual(by_id["compose"]["files_in"], 36)
         self.assertEqual(by_id["compose"]["files_out"], 1)
+        self.assertGreater(by_id["compose"]["bytes_out"], 0)
         self.assertEqual(by_id["concat"]["files_in"], 1)
         self.assertEqual(by_id["concat"]["files_out"], 1)
         self.assertEqual(by_id["upload"]["files_in"], 1)
         self.assertEqual(by_id["upload"]["files_out"], 1)
+        self.assertEqual(by_id["upload"]["size_out"], by_id["compose"]["size_out"])
 
     def test_build_pipeline_current_concat_after_trips(self) -> None:
         rows = [

@@ -66,6 +66,7 @@ def _volume_block(
 
 
 _CLIP_SEC = 60.0
+_COMPOSE_MB_PER_MIN = 37.5  # balanced 1080w ~5 Mbps (same as plan_estimate)
 _SIZE_LABEL_RE = re.compile(r"([\d.]+)\s*(GB|MB|KB|B)\b", re.I)
 
 
@@ -76,6 +77,18 @@ def _parse_size_label(text: str) -> int:
     amount = float(m.group(1))
     mult = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
     return int(amount * mult.get(m.group(2).upper(), 1))
+
+
+def _format_io_size(n_bytes: int) -> str:
+    from import_70mai import format_file_size
+
+    return format_file_size(max(0, int(n_bytes)))
+
+
+def _estimate_compose_bytes(duration_sec: float) -> int:
+    if duration_sec <= 0:
+        return 0
+    return int(float(duration_sec) / 60.0 * _COMPOSE_MB_PER_MIN * (1024**2))
 
 
 def _aggregate_filemap(filemap: dict[str, Any]) -> dict[str, dict[str, int | float]]:
@@ -215,6 +228,8 @@ def _pipeline_node(
     detail: str = "",
     files_in: int | None = None,
     files_out: int | None = None,
+    bytes_in: int | None = None,
+    bytes_out: int | None = None,
 ) -> dict[str, Any]:
     node: dict[str, Any] = {
         "id": node_id,
@@ -236,6 +251,12 @@ def _pipeline_node(
         node["files_in"] = int(files_in)
     if files_out is not None and files_out > 0:
         node["files_out"] = int(files_out)
+    if bytes_in is not None and bytes_in > 0:
+        node["bytes_in"] = int(bytes_in)
+        node["size_in"] = _format_io_size(int(bytes_in))
+    if bytes_out is not None and bytes_out > 0:
+        node["bytes_out"] = int(bytes_out)
+        node["size_out"] = _format_io_size(int(bytes_out))
     return node
 
 
@@ -312,6 +333,10 @@ def build_pipeline_summary(
     concat_remain = max(roll_total - roll_concat_done, 0)
     compose_remain = max(trip_total - trip_composed, 0)
     trip_plan_out = max(trip_total, roll_total)
+    # Merge is remux/concat → plan size ≈ source clips; compose re-encodes smaller.
+    merge_plan_bytes = total_bytes
+    plan_dur = sum(float(_row_field(r, "duration_sec") or 0.0) for r in (rows or []))
+    compose_plan_bytes = max(composed_bytes, _estimate_compose_bytes(plan_dur))
 
     nodes = [
         _pipeline_node(
@@ -325,6 +350,8 @@ def build_pipeline_summary(
             arrow_after="не трогаем оригинал",
             files_in=total_clips,
             files_out=total_clips,
+            bytes_in=total_bytes,
+            bytes_out=total_bytes,
         ),
         _pipeline_node(
             "copy",
@@ -341,6 +368,8 @@ def build_pipeline_summary(
             arrow_after="staging, потом удаляется",
             files_in=total_clips,
             files_out=total_clips,
+            bytes_in=total_bytes,
+            bytes_out=total_bytes,
         ),
         _pipeline_node(
             "merge",
@@ -362,6 +391,8 @@ def build_pipeline_summary(
             arrow_after="синхрон Front+Back",
             files_in=total_clips,
             files_out=merge_planned,
+            bytes_in=total_bytes,
+            bytes_out=merge_plan_bytes,
         ),
         _pipeline_node(
             "compose",
@@ -375,6 +406,8 @@ def build_pipeline_summary(
             arrow_after="поездки → ролик",
             files_in=merge_planned,
             files_out=trip_plan_out,
+            bytes_in=merge_plan_bytes,
+            bytes_out=compose_plan_bytes,
         ),
         _pipeline_node(
             "concat",
@@ -387,6 +420,8 @@ def build_pipeline_summary(
             arrow_after="resumable PUT",
             files_in=trip_plan_out,
             files_out=roll_total,
+            bytes_in=compose_plan_bytes,
+            bytes_out=compose_plan_bytes,
         ),
         _pipeline_node(
             "upload",
@@ -398,6 +433,8 @@ def build_pipeline_summary(
             remaining=_volume_block(chunks=upload_remain),
             files_in=roll_total,
             files_out=roll_total,
+            bytes_in=compose_plan_bytes,
+            bytes_out=compose_plan_bytes,
         ),
     ]
     if import_active:
@@ -667,6 +704,7 @@ def build_pipeline_current(
     processes: list[dict[str, Any]],
     temp_dir: Path | None = None,
     merge_files: int | None = None,
+    source_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Active roll only — no cumulative ✓ from other chunks."""
     chunk_rows, ctx = _current_chunk_context(rows, live)
@@ -762,6 +800,9 @@ def build_pipeline_current(
         duration_sec=duration_sec,
         clip_count=clip_count,
     )
+    clip_bytes = max(0, int(source_bytes or 0))
+    merge_bytes = clip_bytes
+    compose_bytes = _estimate_compose_bytes(duration_sec)
 
     live_dict = live if isinstance(live, dict) else {}
 
@@ -804,6 +845,8 @@ def build_pipeline_current(
             arrow_after="не трогаем оригинал",
             files_in=clip_count,
             files_out=clip_count,
+            bytes_in=clip_bytes,
+            bytes_out=clip_bytes,
         ),
         _pipeline_node(
             "copy",
@@ -816,6 +859,8 @@ def build_pipeline_current(
             arrow_after="staging, потом удаляется",
             files_in=clip_count,
             files_out=clip_count,
+            bytes_in=clip_bytes,
+            bytes_out=clip_bytes,
         ),
         _pipeline_node(
             "merge",
@@ -828,6 +873,8 @@ def build_pipeline_current(
             arrow_after="синхрон Front+Back",
             files_in=clip_count,
             files_out=merge_out,
+            bytes_in=clip_bytes,
+            bytes_out=merge_bytes,
         ),
         _pipeline_node(
             "compose",
@@ -840,6 +887,8 @@ def build_pipeline_current(
             arrow_after="поездки → ролик",
             files_in=merge_out,
             files_out=trip_out,
+            bytes_in=merge_bytes,
+            bytes_out=compose_bytes,
         ),
         _pipeline_node(
             "concat",
@@ -852,6 +901,8 @@ def build_pipeline_current(
             arrow_after="resumable PUT",
             files_in=trip_out,
             files_out=roll_out,
+            bytes_in=compose_bytes,
+            bytes_out=compose_bytes,
         ),
         _pipeline_node(
             "upload",
@@ -863,6 +914,8 @@ def build_pipeline_current(
             detail=upload_f["detail"],
             files_in=roll_out,
             files_out=roll_out,
+            bytes_in=compose_bytes,
+            bytes_out=compose_bytes,
         ),
     ]
     # Attach speed/ETA onto active nodes for prominent UI.
@@ -899,6 +952,19 @@ def build_pipeline_payload(
 ) -> dict[str, Any]:
     """Summary (whole card) + current (active roll) pipeline diagrams."""
     del sd_card  # kept for caller symmetry / future use
+    by_status = _aggregate_filemap(filemap)
+    card_bytes = sum(int(v.get("bytes") or 0) for v in by_status.values())
+    card_clips = int(filemap.get("total") or 0)
+    # Proportion clip bytes for the active roll (filemap is whole-card).
+    cur_clips = 0
+    live_dict = live if isinstance(live, dict) else {}
+    chunk_rows, _ctx = _current_chunk_context(rows, live_dict)
+    if chunk_rows:
+        cur_clips = sum(int(_row_field(r, "clip_count") or 0) for r in chunk_rows)
+    if card_clips > 0 and cur_clips > 0 and card_bytes > 0:
+        source_bytes = int(card_bytes * cur_clips / card_clips)
+    else:
+        source_bytes = 0
     return {
         "summary": build_pipeline_summary(
             filemap=filemap,
@@ -914,6 +980,7 @@ def build_pipeline_payload(
             processes=processes,
             temp_dir=temp_dir,
             merge_files=merge_files,
+            source_bytes=source_bytes,
         ),
     }
 
@@ -1750,9 +1817,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const inn = Number(node.files_in) || 0;
       const out = Number(node.files_out) || 0;
       if (!inn && !out) return '';
+      const side = (n, sz) => n ? (sz ? (n + ' · ' + sz) : String(n)) : '';
       const bits = [];
-      if (inn) bits.push('вход ' + inn);
-      if (out) bits.push('выход ' + out);
+      if (inn) bits.push('вход ' + side(inn, node.size_in || ''));
+      if (out) bits.push('выход ' + side(out, node.size_out || ''));
       return `<div class="pl-vol pl-io"><span>файлы:</span> ${esc(bits.join(' → '))}</div>`;
     }
     function renderPipelineBlock(el, panel, block, mode) {
