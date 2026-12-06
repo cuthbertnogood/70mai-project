@@ -1,0 +1,12 @@
+---
+description: Always push commits to GitHub after creating them
+alwaysApply: true
+---
+
+# GitHub push
+
+After any successful `git commit` in this repo, **push to `origin`** (`git push` / `git push -u origin HEAD` as needed).
+
+- Do this by default — the user wants everything on GitHub, not only local commits.
+- If push fails (auth, network, rejected), report the error and stop; do not force-push unless explicitly asked.
+- Still only **create** commits when the user asks (or when an existing project workflow already commits).
