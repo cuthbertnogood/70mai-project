@@ -11,8 +11,10 @@ from pathlib import Path
 
 from problem_log import (
     analyze_problem_log,
+    append_problem,
     collect_problem_payload,
     problem_log_path,
+    read_recent_problems,
     sync_problem_log,
 )
 
@@ -105,6 +107,48 @@ class ProblemLogTests(unittest.TestCase):
         self.assertGreaterEqual(analysis["counts"].get("repair", 0), 1)
         self.assertGreaterEqual(analysis["counts"].get("bad_clip", 0), 1)
         self.assertIn(analysis["top_kind"], {"repair", "bad_clip"})
+
+    def test_ignores_informational_oauth_and_sd_wait(self) -> None:
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        (self.temp / "publish_all.log").write_text(
+            f"{now} Waiting for 70mai SD card (poll every 15s)...\n"
+            f"{now} OAuth (SD): /Volumes/NO NAME/.70mai/auth\n"
+            f"{now} QUOTA NOTE: 6 upload(s) pending, 6 of ~6 daily slot(s) left. OK to proceed.\n"
+            f"{now} YouTube upload ready (network + OAuth OK)\n"
+            f"{now} ERROR: Disk free 0.1 GB < 20 GB reserve — cannot compose\n",
+            encoding="utf-8",
+        )
+        added = sync_problem_log(self.temp)
+        self.assertEqual(added, 1)
+        payload = collect_problem_payload(self.temp, limit=10)
+        joined = "\n".join(payload["lines"])
+        self.assertIn("Disk free", joined)
+        self.assertNotIn("Waiting for 70mai", joined)
+        self.assertNotIn("upload ready", joined)
+
+    def test_recent_sorted_by_event_time(self) -> None:
+        # Append-order puts the old error last; UI/analysis must prefer event time.
+        append_problem(
+            self.temp,
+            kind="error",
+            message="fresh merge failed",
+            source="test",
+            ts="2026-12-06T12:00:00Z",
+            fingerprint="fresh-err",
+        )
+        append_problem(
+            self.temp,
+            kind="upload",
+            message="stale oauth missing",
+            source="test",
+            ts="2026-09-19T10:00:00Z",
+            fingerprint="stale-up",
+        )
+        recent = read_recent_problems(self.temp, limit=1)
+        self.assertEqual(len(recent), 1)
+        self.assertIn("fresh merge failed", recent[0]["message"])
+        analysis = analyze_problem_log(self.temp)
+        self.assertIn("fresh merge failed", analysis["latest_error"])
 
 
 if __name__ == "__main__":

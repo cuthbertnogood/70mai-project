@@ -29,15 +29,24 @@ _BOTTLENECK_DEDUP_SEC = 120
 _FAIL_RE = re.compile(
     r"(?:ERROR:|✗ merge failed|Import failed|Import had merge failure|"
     r"\[repair\] retry|ffprobe validation:|forcing import rebuild|"
-    r"auto-retry|Upload failed|compose failed|OAuth|quota|"
-    r"disk (?:full|low)|no space|stall(?:ed)?|watchdog)",
+    r"auto-retry|Upload failed|compose failed|"
+    r"OAuth (?:credentials not found|error|failed)|quota exceeded|"
+    r"Disk (?:free|full)|disk low|no space|RuntimeError:|"
+    r"stall(?:ed)?|watchdog)",
     re.I,
 )
 
 _BOTTLENECK_RE = re.compile(
-    r"(?:узкое место|waiting for|ждёт (?:copy|merge|данные)|"
+    r"(?:узкое место|ждёт (?:copy|merge|данные)|"
     r"ahead полный|merge ждёт|copy простаивает|"
-    r"SD→SSD.*медлен|throughput below|slow)",
+    r"SD→SSD.*медлен|throughput below|slow|"
+    r"waiting for (?:copy|merge|encode|upload))",
+    re.I,
+)
+
+_INFO_NOISE_RE = re.compile(
+    r"(?:upload ready|OK to proceed|QUOTA NOTE:|OAuth \(SD\):|"
+    r"Waiting for 70mai SD card|poll every)",
     re.I,
 )
 
@@ -150,6 +159,8 @@ def _recent_fingerprints(temp_dir: Path, *, limit: int = 200) -> set[str]:
 
 
 def _classify_log_line(body: str) -> str | None:
+    if _INFO_NOISE_RE.search(body):
+        return None
     if _BOTTLENECK_RE.search(body):
         return "bottleneck"
     if re.search(r"auto-retry|forcing import rebuild|Import had merge failure", body, re.I):
@@ -532,21 +543,42 @@ def sync_problem_log(temp_dir: Path, *, source: Path | None = None) -> int:
     return added
 
 
+def _entry_sort_key(entry: dict[str, Any]) -> str:
+    """ISO-ish timestamp for ordering (missing → empty → sorts first)."""
+    return str(entry.get("ts") or "")
+
+
+def _is_noise_entry(entry: dict[str, Any]) -> bool:
+    msg = str(entry.get("message") or "")
+    return bool(_INFO_NOISE_RE.search(msg))
+
+
 def read_recent_problems(
     temp_dir: Path, *, limit: int = _DEFAULT_UI_LIMIT
 ) -> list[dict[str, Any]]:
-    entries = _read_jsonl_tail(problem_log_path(temp_dir), limit=max(limit * 3, 40))
+    # Read a wider tail, then pick the newest by event time (not append order).
+    entries = [
+        e
+        for e in _read_jsonl_tail(problem_log_path(temp_dir), limit=max(limit * 8, 80))
+        if not _is_noise_entry(e)
+    ]
+    entries.sort(key=_entry_sort_key)
     return entries[-limit:]
 
 
 def analyze_problem_log(temp_dir: Path) -> dict[str, Any]:
     """Aggregate counts / top kinds / recommendation from problems.jsonl."""
-    entries = _read_jsonl_tail(problem_log_path(temp_dir), limit=500)
+    entries = [
+        e
+        for e in _read_jsonl_tail(problem_log_path(temp_dir), limit=500)
+        if not _is_noise_entry(e)
+    ]
+    entries_by_time = sorted(entries, key=_entry_sort_key)
     counts: Counter[str] = Counter()
     codes: Counter[str] = Counter()
     latest_bottleneck = ""
     latest_error = ""
-    for entry in entries:
+    for entry in entries_by_time:
         kind = str(entry.get("kind") or "warn")
         counts[kind] += 1
         code = str(entry.get("code") or "")
@@ -558,8 +590,8 @@ def analyze_problem_log(temp_dir: Path) -> dict[str, Any]:
         if kind in {"error", "upload", "stall"} and msg:
             latest_error = msg
 
-    # Prefer the most recent window for "what to do now".
-    recent = entries[-20:] if entries else []
+    # Prefer the most recent window (by event time) for "what to do now".
+    recent = entries_by_time[-20:] if entries_by_time else []
     recent_counts: Counter[str] = Counter(
         str(e.get("kind") or "warn") for e in recent
     )

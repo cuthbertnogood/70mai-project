@@ -1144,7 +1144,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   </table>
   <div class="live-log" id="live-log" hidden></div>
   <div class="failures" id="failures" hidden></div>
-  <div class="problems-log" id="problems-log" hidden></div>
+  <div class="problems-log" id="problems-log">
+    <strong>Проблемы / узкие места</strong>
+    <div class="pa-meta">загрузка…</div>
+  </div>
     </div>
     <aside class="sd-panel">
       <h2>Флешка (SD)</h2>
@@ -1510,27 +1513,29 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const problemsEl = document.getElementById('problems-log');
       const problemLines = data.problems || [];
       const pa = data.problem_analysis || {};
-      if (problemLines.length || (pa.total && pa.total > 0)) {
-        problemsEl.hidden = false;
+      {
         const counts = pa.counts || {};
         const countBits = Object.keys(counts).map(k => k + '=' + counts[k]).join(' · ');
         const metaBits = [];
         if (pa.total) metaBits.push('всего ' + pa.total);
         if (countBits) metaBits.push(countBits);
         if (pa.latest_bottleneck) metaBits.push(pa.latest_bottleneck);
+        else if (pa.latest_error) metaBits.push(pa.latest_error);
         let html = '<strong>Проблемы / узкие места</strong>';
         if (metaBits.length) {
           html += '<div class="pa-meta">' + esc(metaBits.join(' · ')) + '</div>';
         } else {
-          html += '<br>';
+          html += '<div class="pa-meta">отдельный лог problems.jsonl · анализ ошибок и bottleneck</div>';
         }
-        html += problemLines.map(esc).join('<br>');
+        if (problemLines.length) {
+          html += problemLines.map(esc).join('<br>');
+        } else {
+          html += '<div class="pa-meta">нет записей</div>';
+        }
         if (pa.recommendation) {
           html += '<div class="pa-rec">' + esc(pa.recommendation) + '</div>';
         }
         problemsEl.innerHTML = html;
-      } else {
-        problemsEl.hidden = true;
       }
       const sd = data.sd_card || {};
       const sdMeta = document.getElementById('sd-meta');
