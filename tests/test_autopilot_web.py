@@ -84,24 +84,61 @@ class AutopilotWebTests(unittest.TestCase):
                     ]
                 }
             ],
+            "host": {
+                "merged": {"files": 4, "clips": 7},
+                "compose": {"files": 2},
+                "youtube": {"done": 1, "total": 3},
+            },
         }
+        rows = [
+            {
+                "record_type": "Normal",
+                "chunk_index": 1,
+                "status": "done",
+                "duration_sec": 3600,
+                "clip_count": 2,
+            },
+            {
+                "record_type": "Normal",
+                "chunk_index": 2,
+                "status": "composed",
+                "duration_sec": 3600,
+                "clip_count": 2,
+            },
+            {
+                "record_type": "Normal",
+                "chunk_index": 3,
+                "status": "pending",
+                "duration_sec": 3600,
+                "clip_count": 2,
+            },
+        ]
         summary = build_pipeline_summary(
             filemap=filemap,
             usage={"merged": 100, "composed": 50, "total": 150},
+            rows=rows,
         )
         by_id = {n["id"]: n for n in summary["nodes"]}
         self.assertEqual(by_id["sd"]["passed"]["clips"], 10)
         self.assertEqual(by_id["copy"]["passed"]["clips"], 7)
         self.assertEqual(by_id["copy"]["remaining"]["clips"], 3)
-        self.assertEqual(by_id["compose"]["passed"]["clips"], 4)
-        self.assertEqual(by_id["compose"]["remaining"]["clips"], 3)
-        self.assertEqual(by_id["upload"]["passed"]["clips"], 2)
-        self.assertEqual(by_id["upload"]["remaining"]["clips"], 2)
+        # merge: plan 10 clips → ceil(10/10)=1 merge file (max with on-disk 4 → 4)
+        self.assertEqual(by_id["merge"]["files_in"], 10)
+        self.assertEqual(by_id["merge"]["files_out"], 4)
+        self.assertEqual(by_id["merge"]["passed"]["files"], 4)
+        self.assertEqual(by_id["merge"]["passed"]["clips"], 7)
+        # compose/concat/upload in trip/roll units from rows + youtube
+        self.assertEqual(by_id["compose"]["files_out"], 3)
+        self.assertEqual(by_id["compose"]["passed"]["files"], 2)
+        self.assertEqual(by_id["compose"]["remaining"]["files"], 1)
+        self.assertEqual(by_id["concat"]["files_in"], 3)
+        self.assertEqual(by_id["concat"]["files_out"], 3)
+        self.assertEqual(by_id["concat"]["passed"]["chunks"], 2)
+        self.assertEqual(by_id["upload"]["passed"]["chunks"], 1)
+        self.assertEqual(by_id["upload"]["remaining"]["chunks"], 2)
         self.assertEqual(by_id["upload"]["state"], "wait")
         self.assertEqual(by_id["sd"]["files_in"], 10)
-        self.assertEqual(by_id["sd"]["files_out"], 10)
         self.assertEqual(by_id["copy"]["files_in"], 10)
-        self.assertEqual(by_id["merge"]["files_in"], 10)
 
     def test_pipeline_summary_switches_to_live_import_immediately(self) -> None:
         summary = build_pipeline_summary(
@@ -268,7 +305,6 @@ class AutopilotWebTests(unittest.TestCase):
         )
         self.assertEqual(pipeline["summary"]["nodes"][4]["id"], "concat")
         self.assertEqual(pipeline["summary"]["nodes"][5]["id"], "upload")
-        self.assertEqual(pipeline["summary"]["nodes"][5]["passed"]["clips"], 2)
         self.assertEqual(pipeline["current"]["nodes"][5]["state"], "wait")
 
     def test_filemap_falls_back_to_find_sd_card(self) -> None:

@@ -45,6 +45,7 @@ def _volume_block(
     bytes_total: int = 0,
     clips: int = 0,
     chunks: int = 0,
+    files: int = 0,
 ) -> dict[str, Any]:
     from import_70mai import format_duration
     from publish_all_70mai import format_gb
@@ -59,6 +60,8 @@ def _volume_block(
         out["clips"] = clips
     if chunks > 0:
         out["chunks"] = chunks
+    if files > 0:
+        out["files"] = files
     return out
 
 
@@ -121,6 +124,51 @@ def _estimate_merge_files(
     return slots * 2
 
 
+def _estimate_card_merge_files(total_clips: int) -> int:
+    """Whole-card merge MP4 estimate: filemap total is Front+Back (~10 clips/file)."""
+    if total_clips <= 0:
+        return 0
+    return max(1, int(math.ceil(total_clips / 10.0)))
+
+
+def _summary_plan_counts(
+    rows: list[Any] | None,
+    *,
+    youtube_total: int,
+    youtube_done: int,
+) -> tuple[int, int, int, int]:
+    """Return (trip_total, trip_composed, roll_total, roll_concat_done)."""
+    row_list = list(rows or [])
+    trip_total = len(row_list)
+    trip_composed = 0
+    by_chunk: dict[tuple[str, int], list[str]] = {}
+    for row in row_list:
+        st = str(_row_field(row, "status") or "")
+        if st in ("composed", "upload", "done"):
+            trip_composed += 1
+        key = (
+            str(_row_field(row, "record_type") or ""),
+            int(_row_field(row, "chunk_index") or 0),
+        )
+        by_chunk.setdefault(key, []).append(st)
+    roll_total = max(int(youtube_total or 0), len(by_chunk), 0)
+    if not by_chunk and roll_total <= 0:
+        return trip_total, trip_composed, 0, 0
+    if not by_chunk:
+        # No rows yet — treat uploaded YouTube count as concat/upload progress.
+        return trip_total, trip_composed, roll_total, int(youtube_done or 0)
+    roll_concat_done = 0
+    for statuses in by_chunk.values():
+        if statuses and all(s in ("composed", "upload", "done") for s in statuses):
+            roll_concat_done += 1
+    # Uploaded rolls are past concat even if a row still says "composed".
+    roll_concat_done = max(roll_concat_done, int(youtube_done or 0))
+    if trip_total <= 0:
+        trip_total = roll_total
+        trip_composed = max(trip_composed, roll_concat_done)
+    return trip_total, trip_composed, roll_total, min(roll_concat_done, roll_total or roll_concat_done)
+
+
 def _pipeline_node(
     node_id: str,
     label: str,
@@ -166,8 +214,9 @@ def build_pipeline_summary(
     live: dict[str, Any] | None = None,
     processes: list[dict[str, Any]] | None = None,
     temp_dir: Path | None = None,
+    rows: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Whole-card progress, overlaid with live import activity when present."""
+    """Whole-card progress in each stage's own units (clips / merges / trips / rolls)."""
     live = live if isinstance(live, dict) else {}
     processes = processes or []
     conveyors = live.get("conveyors")
@@ -191,6 +240,7 @@ def build_pipeline_summary(
             for key, value in (("detail", detail), ("speed", speed), ("eta", eta))
             if value
         }
+
     by_status = _aggregate_filemap(filemap)
     counts = filemap.get("counts") if isinstance(filemap.get("counts"), dict) else {}
     total_clips = int(filemap.get("total") or 0)
@@ -201,23 +251,25 @@ def build_pipeline_summary(
         bytes_total = sum(int(by_status.get(s, {}).get("bytes") or 0) for s in statuses)
         return clips, bytes_total
 
-    sd_passed = _vol_from_clips_bytes(total_clips, total_bytes)
-    merge_passed_c, merge_passed_b = _clips_bytes(("merged", "composed", "uploaded"))
-    merge_remain_c, merge_remain_b = _clips_bytes(("oncard", "planned"))
-    compose_passed_c, compose_passed_b = _clips_bytes(("composed", "uploaded"))
-    compose_remain_c, compose_remain_b = _clips_bytes(("merged",))
-    upload_passed_c, upload_passed_b = _clips_bytes(("uploaded",))
-    upload_remain_c, upload_remain_b = _clips_bytes(("composed",))
+    copied_c, copied_b = _clips_bytes(("merged", "composed", "uploaded"))
+    pending_c, pending_b = _clips_bytes(("oncard", "planned"))
+    merged_clips_c, _merged_clips_b = _clips_bytes(("merged", "composed", "uploaded"))
 
     merged_bytes = int(usage.get("merged") or 0)
     composed_bytes = int(usage.get("composed") or 0)
     host = filemap.get("host") if isinstance(filemap.get("host"), dict) else {}
-    merge_files = int((host.get("merged") or {}).get("files") or 0)
+    merge_on_disk = int((host.get("merged") or {}).get("files") or 0)
     youtube_total = int((host.get("youtube") or {}).get("total") or 0)
-    compose_files = int((host.get("compose") or {}).get("files") or 0)
-    roll_files = max(youtube_total, 0)
-    # Trip parts on disk if present; else ≈ one part per roll.
-    trip_files = max(compose_files, roll_files)
+    youtube_done = int((host.get("youtube") or {}).get("done") or 0)
+    merge_planned = max(_estimate_card_merge_files(total_clips), merge_on_disk)
+    trip_total, trip_composed, roll_total, roll_concat_done = _summary_plan_counts(
+        rows, youtube_total=youtube_total, youtube_done=youtube_done
+    )
+    if roll_total <= 0 and youtube_total > 0:
+        roll_total = youtube_total
+    upload_remain = max(roll_total - youtube_done, 0)
+    concat_remain = max(roll_total - roll_concat_done, 0)
+    compose_remain = max(trip_total - trip_composed, 0)
 
     nodes = [
         _pipeline_node(
@@ -226,7 +278,7 @@ def build_pipeline_summary(
             "Исходники: минутные клипы Front/Back",
             "флешка 70mai",
             state="done" if total_clips > 0 else "wait",
-            passed=sd_passed,
+            passed=_vol_from_clips_bytes(total_clips, total_bytes),
             on_disk=_volume_block(bytes_total=total_bytes),
             arrow_after="не трогаем оригинал",
             files_in=total_clips,
@@ -240,10 +292,10 @@ def build_pipeline_summary(
             state=(
                 "active"
                 if import_active
-                else _summary_node_state(merge_passed_c, merge_remain_c)
+                else _summary_node_state(copied_c, pending_c)
             ),
-            passed=_vol_from_clips_bytes(merge_passed_c, merge_passed_b),
-            remaining=_vol_from_clips_bytes(merge_remain_c, merge_remain_b),
+            passed=_vol_from_clips_bytes(copied_c, copied_b),
+            remaining=_vol_from_clips_bytes(pending_c, pending_b),
             arrow_after="staging, потом удаляется",
             files_in=total_clips,
             files_out=total_clips,
@@ -256,50 +308,54 @@ def build_pipeline_summary(
             state=(
                 "active"
                 if import_active
-                else _summary_node_state(merge_passed_c, merge_remain_c)
+                else _summary_node_state(merged_clips_c, pending_c)
             ),
-            passed=_vol_from_clips_bytes(merge_passed_c, merge_passed_b),
-            remaining=_vol_from_clips_bytes(merge_remain_c, merge_remain_b),
-            on_disk=_volume_block(bytes_total=merged_bytes),
+            passed=_volume_block(
+                clips=merged_clips_c,
+                files=merge_on_disk,
+                bytes_total=merged_bytes,
+            ),
+            remaining=_vol_from_clips_bytes(pending_c, pending_b),
+            on_disk=_volume_block(bytes_total=merged_bytes, files=merge_on_disk),
             arrow_after="синхрон Front+Back",
             files_in=total_clips,
-            files_out=merge_files,
+            files_out=merge_planned,
         ),
         _pipeline_node(
             "compose",
             "compose",
             "Вертикальный 2-cam trip MP4",
             "merged → trip MP4",
-            state=_summary_node_state(compose_passed_c, compose_remain_c),
-            passed=_vol_from_clips_bytes(compose_passed_c, compose_passed_b),
-            remaining=_vol_from_clips_bytes(compose_remain_c, compose_remain_b),
+            state=_summary_node_state(trip_composed, compose_remain),
+            passed=_volume_block(files=trip_composed, bytes_total=composed_bytes),
+            remaining=_volume_block(files=compose_remain),
             on_disk=_volume_block(bytes_total=composed_bytes),
             arrow_after="поездки → ролик",
-            files_in=merge_files,
-            files_out=trip_files,
+            files_in=merge_planned,
+            files_out=max(trip_total, roll_total),
         ),
         _pipeline_node(
             "concat",
             "concat",
             "Склейка trip-частей в один ролик",
             "trip×N → part MP4",
-            state=_summary_node_state(upload_passed_c, upload_remain_c),
-            passed=_vol_from_clips_bytes(upload_passed_c, upload_passed_b),
-            remaining=_vol_from_clips_bytes(upload_remain_c, upload_remain_b),
+            state=_summary_node_state(roll_concat_done, concat_remain),
+            passed=_volume_block(chunks=roll_concat_done),
+            remaining=_volume_block(chunks=concat_remain),
             arrow_after="resumable PUT",
-            files_in=trip_files,
-            files_out=roll_files,
+            files_in=max(trip_total, roll_total),
+            files_out=roll_total,
         ),
         _pipeline_node(
             "upload",
             "upload",
             "Публикация на YouTube",
             "Mac → YouTube",
-            state=_summary_node_state(upload_passed_c, upload_remain_c),
-            passed=_vol_from_clips_bytes(upload_passed_c, upload_passed_b),
-            remaining=_vol_from_clips_bytes(upload_remain_c, upload_remain_b),
-            files_in=roll_files,
-            files_out=roll_files,
+            state=_summary_node_state(youtube_done, upload_remain),
+            passed=_volume_block(chunks=youtube_done),
+            remaining=_volume_block(chunks=upload_remain),
+            files_in=roll_total,
+            files_out=roll_total,
         ),
     ]
     if import_active:
@@ -740,6 +796,7 @@ def build_pipeline_payload(
             live=live,
             processes=processes,
             temp_dir=temp_dir,
+            rows=rows,
         ),
         "current": build_pipeline_current(
             rows=rows,
@@ -1538,6 +1595,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       const parts = [];
       if (vol.hours && vol.hours !== '—') parts.push(vol.hours);
       if (vol.size && vol.size !== '—') parts.push(vol.size);
+      if (vol.files) parts.push(vol.files + ' файл.');
       if (vol.clips) parts.push(vol.clips + ' клип.');
       if (vol.chunks) parts.push(vol.chunks + ' рол.');
       if (!parts.length) return '';
