@@ -1501,6 +1501,24 @@ def publish_and_upload_trips(
 
         if upload_only:
             if not part_path.is_file():
+                # Prefer concat part_NN.mp4 when trip files were already deleted.
+                chunk_part = compose_part_path(
+                    temp_dir, record_type, chunk.index
+                )
+                if chunk_part.is_file() and chunk_part.stat().st_size > 1_000_000:
+                    log(
+                        f"  Warning: missing {part_path.name}; "
+                        f"use chunk-mode upload-only for {chunk_part.name}"
+                    )
+                    summary.failed += 1
+                    summary.errors.append(
+                        f"chunk {chunk.index}: per-trip upload-only but only "
+                        f"{chunk_part.name} exists — re-run without "
+                        f"--per-trip-upload"
+                    )
+                    if continue_on_error:
+                        continue
+                    raise SystemExit(1)
                 log(f"  Warning: missing {part_path} — skip")
                 summary.skipped += 1
                 continue
@@ -1991,7 +2009,10 @@ def main() -> None:
     args.telemetry = telemetry_requested(args.telemetry)
 
     if args.upload_only:
-        args.per_trip_upload = True
+        # Chunk mode (default) uploads concat part_NN.mp4 — trip_*.mp4 are
+        # deleted after concat. Do NOT force --per-trip-upload here; that made
+        # resume upload-only skip every trip («missing trip_NN.mp4») while
+        # part_NN.mp4 sat on disk. Explicit --per-trip-upload still works.
         if not args.resume_upload:
             args.resume_upload = True
 
@@ -2249,7 +2270,7 @@ def main() -> None:
 
             pl_title = args.playlist or ""
 
-            if not args.dry_run:
+            if not args.dry_run and not args.upload_only:
                 guard_free_disk(
                     args.check_disk,
                     args.min_free_gb,
@@ -2261,26 +2282,53 @@ def main() -> None:
                     prune_merged=args.prune_merged,
                     chunk_mode=True,
                 )
-            output = publish_chunk(
-                chunk,
-                video_dir=args.video_dir,
-                temp_dir=args.temp_dir,
-                ffmpeg=ffmpeg or "ffmpeg",
-                profile_args=profile_args,
-                audio_source=args.audio,
-                telemetry=args.telemetry,
-                gps_dir=args.gps_dir or args.source,
-                telemetry_map_size=args.telemetry_map_size,
-                dry_run=args.dry_run,
-                trip_only=args.trip,
-                repair=args.repair,
-                source=args.source,
-            )
+            if args.upload_only:
+                output = compose_part_path(
+                    args.temp_dir, record_type, chunk.index
+                )
+                if args.dry_run:
+                    if output.is_file():
+                        log(
+                            f"  Would upload {output.name} "
+                            f"({format_file_size(output.stat().st_size)})"
+                        )
+                    else:
+                        log(f"  Would upload {output.name} (missing)")
+                    continue
+                if not output.is_file() or output.stat().st_size < 1_000_000:
+                    log(f"  Warning: missing {output} — cannot upload-only")
+                    summary.failed += 1
+                    summary.errors.append(
+                        f"chunk {chunk.index}: missing {output.name} for upload-only"
+                    )
+                    if args.continue_on_error:
+                        continue
+                    raise SystemExit(1)
+                log(
+                    f"  Upload-only: {output.name} "
+                    f"({format_file_size(output.stat().st_size)})"
+                )
+            else:
+                output = publish_chunk(
+                    chunk,
+                    video_dir=args.video_dir,
+                    temp_dir=args.temp_dir,
+                    ffmpeg=ffmpeg or "ffmpeg",
+                    profile_args=profile_args,
+                    audio_source=args.audio,
+                    telemetry=args.telemetry,
+                    gps_dir=args.gps_dir or args.source,
+                    telemetry_map_size=args.telemetry_map_size,
+                    dry_run=args.dry_run,
+                    trip_only=args.trip,
+                    repair=args.repair,
+                    source=args.source,
+                )
 
             if args.dry_run:
                 continue
 
-            if args.prune_merged == "after-compose":
+            if args.prune_merged == "after-compose" and not args.upload_only:
                 prune_merged_for_trip(
                     args.video_dir, record_type, chunk.start, chunk.end
                 )

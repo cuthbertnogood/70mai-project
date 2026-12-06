@@ -4389,18 +4389,20 @@ def _upload_panel_filemap(
     pct_f = float(pct) if isinstance(pct, (int, float)) else None
     file_hint = str(live_dict.get("upload_file") or "").strip()
 
-    path = _resolve_upload_mp4(temp_dir, live_rt, live_chunk, live_trip)
-    if path is None and temp_dir is not None and file_hint:
-        # Fallback: search typed dirs for the log file name (part_01.mp4).
+    path: Path | None = None
+    # Prefer explicit part_NN.mp4 from the upload log over a live compose trip.
+    if temp_dir is not None and file_hint:
         for rt in ("Normal", "Event", "Parking"):
             cand = temp_dir / rt / file_hint
             try:
-                if cand.is_file():
+                if cand.is_file() and cand.stat().st_size > 0:
                     path = cand
                     live_rt = live_rt or rt
                     break
             except OSError:
                 continue
+    if path is None:
+        path = _resolve_upload_mp4(temp_dir, live_rt, live_chunk, live_trip)
 
     if path is None or not path.is_file():
         return empty
@@ -4606,14 +4608,28 @@ def build_upload_panel(
         if telem.get("elapsed"):
             upload_st["elapsed"] = telem["elapsed"]
 
+    active = upload_alive
+    # Idle map: pending part_NN.mp4 only — never the in-progress compose trip.
+    idle_live = dict(upload_st)
+    if not active:
+        idle_live.pop("trip_index", None)
+        # Drop compose chunk focus; prefer last upload part from log/diag.
+        if file_from_log:
+            idle_live["upload_file"] = file_from_log
+            m_part = re.match(r"part_(\d+)\.mp4$", file_from_log, re.I)
+            if m_part:
+                idle_live["chunk_index"] = int(m_part.group(1))
+        elif phase in ("compose", "stall", "import"):
+            idle_live["chunk_index"] = 0
+        if not str(idle_live.get("record_type") or "").strip():
+            idle_live["record_type"] = str(st.get("record_type") or "Normal")
     filemap = _upload_panel_filemap(
         temp_dir=temp_dir,
-        live=upload_st,
+        live=idle_live if not active else upload_st,
         rows=rows,
         types=types,
         uploading=upload_alive,
     )
-    active = upload_alive
     idle_payload = {
         "active": False,
         "phase": "",
@@ -4636,6 +4652,22 @@ def build_upload_panel(
         "filemap": filemap,
     }
     if not active:
+        # Soft hint when part sits on disk waiting for resume.
+        pending_note = ""
+        if file_from_log or (diag_detail and diag_detail.get("percent") is not None):
+            pct_hint = None
+            if log_detail and isinstance(log_detail.get("percent"), (int, float)):
+                pct_hint = float(log_detail["percent"])
+            elif diag_detail and isinstance(diag_detail.get("percent"), (int, float)):
+                pct_hint = float(diag_detail["percent"])
+            name = file_from_log or (diag_detail or {}).get("file") or "part_??.mp4"
+            if pct_hint is not None and pct_hint < 99.5:
+                pending_note = (
+                    f"ожидание upload — {name} прерван @ {pct_hint:.0f}% "
+                    "(resume при следующем upload-only)"
+                )
+        if pending_note:
+            idle_payload["detail"] = pending_note
         return idle_payload
 
     trip_idx = upload_st.get("trip_index")

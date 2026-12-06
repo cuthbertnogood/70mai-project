@@ -1925,7 +1925,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         : 'Upload · YouTube';
       let html = '';
       if (!active) {
-        html = '<div class="compose-idle">ожидание upload — когда YouTube стартует, здесь % · MB/s · ETA · title / privacy / quota</div>';
+        html = `<div class="compose-idle">${esc(p.detail || 'ожидание upload — когда YouTube стартует, здесь % · MB/s · ETA · title / privacy / quota')}</div>`;
       } else {
         const pct = (typeof p.percent === 'number') ? Math.max(0, Math.min(100, p.percent)) : null;
         const rateBits = [];

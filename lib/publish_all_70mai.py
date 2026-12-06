@@ -1675,15 +1675,19 @@ def main() -> int:
                                     f"Upload [{record_type}] chunk {chunk.index} "
                                     f"finished with errors (exit {ec}) — see {args.log}"
                                 )
-                                type_state = type_store.load(
-                                    resume=True, quiet=True
+                            type_state = type_store.load(
+                                resume=True, quiet=True
+                            )
+                            if not chunk_is_done(type_state, chunk):
+                                # Exit 0 with Uploaded:0 (e.g. old per-trip
+                                # upload-only looking for deleted trip_*.mp4)
+                                # must not advance past a pending part_NN.mp4.
+                                failed = 1
+                                log(
+                                    f"  Retry upload chunk {chunk.index} "
+                                    "(composed file still pending YouTube)"
                                 )
-                                if not chunk_is_done(type_state, chunk):
-                                    log(
-                                        f"  Retry upload chunk {chunk.index} "
-                                        "(composed file still pending YouTube)"
-                                    )
-                                    continue
+                                continue
                             break
 
                         force_import = bool(repair_now)
@@ -1912,14 +1916,15 @@ def main() -> int:
                                 f"Upload [{record_type}] chunk {chunk.index} "
                                 f"finished with errors (exit {ec}) — see {args.log}"
                             )
-                            # Keep the ролик until YouTube OK — do not advance.
-                            type_state = type_store.load(resume=True, quiet=True)
-                            if not chunk_is_done(type_state, chunk):
-                                log(
-                                    f"  Retry upload chunk {chunk.index} "
-                                    "(composed file still pending YouTube)"
-                                )
-                                continue
+                        # Keep the ролик until YouTube OK — do not advance.
+                        type_state = type_store.load(resume=True, quiet=True)
+                        if not chunk_is_done(type_state, chunk):
+                            failed = 1
+                            log(
+                                f"  Retry upload chunk {chunk.index} "
+                                "(composed file still pending YouTube)"
+                            )
+                            continue
                         break
 
                 if prefetch is not None and prefetch.record_type == record_type:
