@@ -4159,6 +4159,539 @@ def build_compose_panel(
     }
 
 
+_UPLOAD_YOUTUBE_TITLE_RE = re.compile(
+    r"YouTube:\s+(.+?)\s+\((\d+)\s+clip",
+)
+_UPLOADING_FILE_RE = re.compile(
+    r"Uploading:\s+(\S+)\s+\(([^)]+)\)\s+[—\-]\s+(.+)$",
+)
+_UPLOADED_URL_RE = re.compile(
+    r"Uploaded:\s+(https://youtu\.be/[A-Za-z0-9_-]+)",
+)
+_QUOTA_NOTE_BODY_RE = re.compile(r"QUOTA NOTE:\s*(.+)$")
+_UPLOAD_RESUME_RE = re.compile(
+    r"(resum(?:e|ing|ed)|session_resumed|--resume-upload)",
+    re.I,
+)
+
+
+def parse_upload_meta_from_log(temp_dir: Path | None) -> dict[str, str]:
+    """Title / size / resume / URL / quota from the latest upload log + diag."""
+    if temp_dir is None:
+        return {}
+    meta: dict[str, str] = {}
+    text = _tail_text(temp_dir / "publish_all.log", max_bytes=120_000)
+    if text:
+        for line in text.splitlines():
+            body = _split_log_ts(line)[1].strip() or line.strip()
+            m = _UPLOAD_YOUTUBE_TITLE_RE.search(body)
+            if m:
+                meta["title"] = m.group(1).strip()[:80]
+                meta["clips"] = f"{m.group(2)} clip(s)"
+            m = _UPLOADING_FILE_RE.search(body)
+            if m:
+                meta["file"] = m.group(1).strip()
+                meta["file_size"] = m.group(2).strip()
+                if not meta.get("title"):
+                    meta["title"] = m.group(3).strip()[:80]
+            m = _UPLOADED_URL_RE.search(body)
+            if m:
+                meta["youtube_url"] = m.group(1).strip()
+            m = _QUOTA_NOTE_BODY_RE.search(body)
+            if m:
+                meta["quota"] = m.group(1).strip()[:120]
+            if _UPLOAD_RESUME_RE.search(body) and "resume" not in meta:
+                meta["resume"] = "resume / session"
+    diag_path = temp_dir / "youtube_upload.diag.jsonl"
+    if diag_path.is_file():
+        try:
+            raw = _tail_text(diag_path, max_bytes=64_000)
+        except OSError:
+            raw = ""
+        for line in reversed(raw.splitlines() if raw else []):
+            try:
+                event = json.loads(line)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("event") or "")
+            if kind == "upload_start":
+                title = str(event.get("title") or "").strip()
+                if title and not meta.get("title"):
+                    meta["title"] = title[:80]
+                if event.get("resume"):
+                    meta["resume"] = "resume session"
+                chunk_b = event.get("chunk_bytes")
+                if isinstance(chunk_b, (int, float)) and chunk_b > 0:
+                    mb = float(chunk_b) / (1024 * 1024)
+                    meta["chunk"] = (
+                        f"{mb:.0f} MB" if mb >= 1 else f"{int(chunk_b)} B"
+                    )
+                size_b = event.get("size_bytes")
+                if isinstance(size_b, (int, float)) and size_b > 0 and not meta.get(
+                    "file_size"
+                ):
+                    meta["file_size"] = _compose_output_size_txt(size_b)
+                break
+            if kind == "session_resumed":
+                meta["resume"] = "session resumed"
+                pct = event.get("progress_pct")
+                if isinstance(pct, (int, float)):
+                    meta["resume"] = f"session resumed @ {float(pct):.0f}%"
+                break
+            if kind == "upload_success":
+                vid = str(event.get("video_id") or "").strip()
+                if vid and not meta.get("youtube_url"):
+                    meta["youtube_url"] = f"https://youtu.be/{vid}"
+                avg = event.get("avg_throughput_mbps")
+                if isinstance(avg, (int, float)) and avg > 0:
+                    meta["avg_speed"] = f"{float(avg):.1f} MB/s avg"
+                break
+    try:
+        from runtime_config import get_runtime
+
+        privacy = str(
+            (get_runtime().get("autopilot") or {}).get("privacy") or ""
+        ).strip()
+        if privacy:
+            meta.setdefault("privacy", privacy)
+    except Exception:
+        pass
+    return meta
+
+
+def _upload_panel_filemap(
+    *,
+    temp_dir: Path | None,
+    live: dict | None,
+    rows: list | None,
+    types: list[str] | None,
+) -> dict:
+    """Upload panel map: composed trip_*.mp4 currently going to YouTube."""
+    empty: dict = {
+        "files": 0,
+        "size": "—",
+        "groups": [],
+        "counts": {},
+        "sources": {
+            "files": 0,
+            "size": "—",
+            "groups": [],
+            "counts": {},
+            "current": [],
+        },
+        "outputs": {"files": 0, "size": "—", "groups": [], "counts": {}},
+    }
+    type_list = list(types) if types else ["Normal", "Event", "Parking"]
+    try:
+        from autopilot_file_map import _host_compose_groups
+        from import_70mai import format_file_size
+    except ImportError:
+        return empty
+
+    live_dict = live if isinstance(live, dict) else {}
+    phase = str(live_dict.get("phase") or "")
+    uploading = phase in ("upload", "oauth")
+    live_trip = int(live_dict.get("trip_index") or 0)
+    live_rt = str(live_dict.get("record_type") or "")
+    live_chunk = int(live_dict.get("chunk_index") or 0)
+    pct = live_dict.get("percent")
+    pct_f = float(pct) if isinstance(pct, (int, float)) else None
+
+    out_files, out_bytes, out_groups = 0, 0, []
+    if temp_dir is not None:
+        try:
+            out_files, out_bytes, out_groups = _host_compose_groups(
+                temp_dir,
+                type_list,
+                rows=rows or [],
+                live=live_dict,
+            )
+        except Exception:
+            out_files, out_bytes, out_groups = 0, 0, []
+
+    if uploading and live_trip > 0 and live_rt and live_chunk > 0:
+        focused: list[dict] = []
+        focus_files = 0
+        for group in out_groups:
+            blocks = []
+            for b in group.get("blocks") or []:
+                if int(b.get("chunk") or 0) != live_chunk:
+                    continue
+                if int(b.get("trip") or 0) != live_trip:
+                    continue
+                entry = dict(b)
+                entry["active"] = True
+                entry["proc"] = "upload"
+                if pct_f is not None and pct_f >= 99.5:
+                    entry["work"] = "done"
+                    entry["proc"] = "почти готово"
+                else:
+                    entry["work"] = "uploading"
+                    entry["proc"] = "сейчас upload"
+                blocks.append(entry)
+            if not blocks:
+                continue
+            focus_files += len(blocks)
+            focused.append({**group, "count": len(blocks), "blocks": blocks})
+        out_groups = focused
+        out_files = focus_files
+        try:
+            p = resolve_compose_trip_path(
+                temp_dir, live_rt, live_chunk, live_trip
+            )
+            out_bytes = p.stat().st_size if p.is_file() else 0
+        except OSError:
+            out_bytes = 0
+
+    out_counts: dict[str, int] = {}
+    current_names: list[str] = []
+    for group in out_groups:
+        for block in group.get("blocks") or []:
+            st = str(block.get("st") or "")
+            if st:
+                out_counts[st] = out_counts.get(st, 0) + 1
+            if block.get("active") or block.get("work") == "uploading":
+                name = str(block.get("n") or "")
+                if name:
+                    current_names.append(name)
+
+    sources = {
+        "files": int(out_files),
+        "size": format_file_size(out_bytes) if out_bytes else "—",
+        "groups": [
+            {**g, "kind": "source", "camera": g.get("camera") or "2cam MP4"}
+            for g in out_groups
+        ],
+        "counts": out_counts,
+        "current": current_names,
+    }
+    # Destination is YouTube (no local file) — mirror source as «итог» status.
+    outputs = {
+        "files": int(out_files),
+        "size": sources["size"],
+        "groups": [
+            {
+                **g,
+                "kind": "output",
+                "camera": "YouTube",
+                "blocks": [
+                    {
+                        **dict(b),
+                        "st": "uploaded"
+                        if (pct_f is not None and pct_f >= 99.5)
+                        else "composed",
+                        "proc": "YouTube"
+                        if uploading
+                        else (b.get("proc") or ""),
+                        "work": "uploading"
+                        if uploading and (pct_f is None or pct_f < 99.5)
+                        else ("done" if uploading else "source"),
+                        "active": bool(uploading),
+                    }
+                    for b in (g.get("blocks") or [])
+                ],
+            }
+            for g in out_groups
+        ],
+        "counts": dict(out_counts),
+    }
+    combined: list[dict] = []
+    for g in sources["groups"]:
+        combined.append(g)
+    for g in outputs["groups"]:
+        combined.append(g)
+    return {
+        "files": int(out_files) * 2 if out_files else 0,
+        "size": sources["size"],
+        "groups": combined,
+        "counts": out_counts,
+        "sources": sources,
+        "outputs": outputs,
+    }
+
+
+def build_upload_panel(
+    *,
+    temp_dir: Path | None,
+    live: dict | None,
+    processes: list | None = None,
+    rows: list | None = None,
+    types: list[str] | None = None,
+) -> dict:
+    """Structured YouTube upload block for the web Dashboard («Upload» panel)."""
+    st = live if isinstance(live, dict) else {}
+    phase = str(st.get("phase") or "")
+    procs = processes or []
+    upload_alive = False
+    proc_info: dict | None = None
+    ffmpeg_encode = False
+    for proc in procs:
+        role = (
+            str(getattr(proc, "role", None) or "")
+            if not isinstance(proc, dict)
+            else str(proc.get("role") or "")
+        )
+        tip = (
+            str(getattr(proc, "tip", None) or "")
+            if not isinstance(proc, dict)
+            else str(proc.get("tip") or "")
+        )
+        if role == "ffmpeg" and "encode" in tip:
+            ffmpeg_encode = True
+        if role != "publish":
+            continue
+        pid = (
+            getattr(proc, "pid", None)
+            if not isinstance(proc, dict)
+            else proc.get("pid")
+        )
+        up = (
+            getattr(proc, "etime_sec", None)
+            if not isinstance(proc, dict)
+            else proc.get("uptime_sec")
+        )
+        proc_info = {
+            "role": role,
+            "pid": pid,
+            "uptime": (
+                _human_etime_seconds(int(up))
+                if isinstance(up, (int, float)) and up >= 0
+                else ""
+            ),
+            "tip": tip[:80],
+        }
+        if phase in ("upload", "oauth"):
+            upload_alive = True
+
+    log_detail = parse_upload_log_detail(temp_dir)
+    log_fresh = False
+    if log_detail and isinstance(log_detail.get("log_ts"), datetime):
+        age = (datetime.now() - log_detail["log_ts"]).total_seconds()
+        log_fresh = 0 <= age <= 180.0
+    if (
+        not upload_alive
+        and proc_info
+        and log_fresh
+        and not ffmpeg_encode
+        and phase not in ("compose", "stall", "import")
+    ):
+        upload_alive = True
+
+    filemap = _upload_panel_filemap(
+        temp_dir=temp_dir,
+        live=st,
+        rows=rows,
+        types=types,
+    )
+    active = phase in ("upload", "oauth") or upload_alive
+    idle_payload = {
+        "active": False,
+        "phase": "",
+        "stalled": False,
+        "title": "upload",
+        "percent": None,
+        "bytes_txt": "",
+        "speed": "",
+        "eta": "",
+        "elapsed": "",
+        "file": "",
+        "output_path": "",
+        "youtube_url": "",
+        "detail": "",
+        "short": "",
+        "meta": {},
+        "process": proc_info if phase in ("upload", "oauth") else None,
+        "log_lines": [],
+        "rows": [],
+        "filemap": filemap,
+    }
+    if not active:
+        return idle_payload
+
+    trip_idx = st.get("trip_index")
+    trip_label = (
+        f"trip_{int(trip_idx):02d}"
+        if isinstance(trip_idx, int) and trip_idx > 0
+        else ""
+    )
+    short, detail_line = format_upload_detail(
+        st, log_detail=log_detail, trip_label=trip_label
+    )
+    meta = parse_upload_meta_from_log(temp_dir)
+
+    record_type = str(st.get("record_type") or "").strip()
+    chunk = st.get("chunk_index")
+    title_bits: list[str] = []
+    if rows:
+        for row in rows:
+            rt = str(_row_field_safe(row, "record_type") or "")
+            ci = _row_field_safe(row, "chunk_index")
+            if rt == record_type and ci == chunk:
+                disp = _row_field_safe(row, "chunk_display_index")
+                total = _row_field_safe(row, "chunk_total")
+                if isinstance(disp, int) and isinstance(total, int) and disp and total:
+                    title_bits.append(f"р{disp}/{total}")
+                break
+    if record_type:
+        title_bits.append(record_type)
+    if trip_label:
+        title_bits.append(trip_label)
+    title = " · ".join(title_bits) if title_bits else "upload"
+
+    pct = None
+    if isinstance(st.get("percent"), (int, float)):
+        pct = float(st["percent"])
+    elif log_detail and isinstance(log_detail.get("percent"), (int, float)):
+        pct = float(log_detail["percent"])
+
+    speed = st.get("speed") if isinstance(st.get("speed"), (int, float)) else None
+    if speed is None and log_detail:
+        speed = log_detail.get("speed")
+    unit = str(st.get("speed_unit") or (log_detail or {}).get("speed_unit") or "MB/s")
+    speed_txt = ""
+    if isinstance(speed, (int, float)) and speed > 0:
+        speed_txt = f"{float(speed):.1f} {unit}"
+
+    eta = str(st.get("eta") or (log_detail or {}).get("eta") or "").strip()
+    elapsed = str(st.get("elapsed") or (log_detail or {}).get("elapsed") or "").strip()
+    bytes_txt = str((log_detail or {}).get("bytes_txt") or "").strip()
+    if not bytes_txt:
+        detail_raw = str(st.get("detail") or "").strip()
+        if detail_raw:
+            bytes_txt = detail_raw.split("·")[0].strip()
+    file_name = str(
+        (log_detail or {}).get("file") or meta.get("file") or ""
+    ).strip()
+    if not file_name and trip_label:
+        file_name = f"{trip_label}.mp4"
+    stalled = bool(st.get("stalled")) or phase == "stall"
+
+    out_path = ""
+    if (
+        temp_dir is not None
+        and record_type
+        and isinstance(chunk, int)
+        and isinstance(trip_idx, int)
+        and trip_idx > 0
+    ):
+        try:
+            path = resolve_compose_trip_path(
+                temp_dir, record_type, int(chunk), int(trip_idx)
+            )
+            out_path = str(path) if path else ""
+            if path and path.is_file() and not meta.get("file_size"):
+                meta["file_size"] = _compose_output_size_txt(path.stat().st_size)
+        except OSError:
+            pass
+
+    youtube_url = str(
+        st.get("youtube_url") or meta.get("youtube_url") or ""
+    ).strip()
+    if not youtube_url and rows:
+        for row in rows:
+            rt = str(_row_field_safe(row, "record_type") or "")
+            ci = _row_field_safe(row, "chunk_index")
+            ti = _row_field_safe(row, "trip_index")
+            if (
+                rt == record_type
+                and ci == chunk
+                and (not trip_idx or ti == trip_idx)
+            ):
+                url = _row_field_safe(row, "youtube_url")
+                if url:
+                    youtube_url = str(url)
+                    break
+
+    log_lines: list[str] = []
+    if temp_dir is not None:
+        for line in collect_live_log_lines(temp_dir, limit=6):
+            low = line.lower()
+            if any(
+                tok in low
+                for tok in (
+                    "upload",
+                    "uploaded",
+                    "youtube",
+                    "quota",
+                    "oauth",
+                    "resume",
+                    "youtu.be",
+                )
+            ):
+                log_lines.append(line)
+        if not log_lines:
+            log_lines = collect_live_log_lines(temp_dir, limit=3)
+
+    rows_kv: list[dict[str, str]] = []
+    if isinstance(pct, (int, float)):
+        rows_kv.append({"k": "Прогресс", "v": f"{pct:.0f}%"})
+    if bytes_txt:
+        rows_kv.append({"k": "Байты", "v": bytes_txt})
+    if speed_txt:
+        rows_kv.append({"k": "Скорость", "v": speed_txt})
+    if elapsed:
+        rows_kv.append({"k": "Прошло", "v": elapsed})
+    if eta:
+        rows_kv.append({"k": "ETA", "v": eta})
+    if file_name:
+        rows_kv.append({"k": "Файл", "v": file_name})
+    if meta.get("file_size"):
+        rows_kv.append({"k": "Размер", "v": meta["file_size"]})
+    if meta.get("title"):
+        rows_kv.append({"k": "Title", "v": meta["title"]})
+    if meta.get("privacy"):
+        rows_kv.append({"k": "Privacy", "v": meta["privacy"]})
+    if meta.get("clips"):
+        rows_kv.append({"k": "Клипы", "v": meta["clips"]})
+    if meta.get("chunk"):
+        rows_kv.append({"k": "Chunk PUT", "v": meta["chunk"]})
+    if meta.get("resume"):
+        rows_kv.append({"k": "Resume", "v": meta["resume"]})
+    if meta.get("quota"):
+        rows_kv.append({"k": "Quota", "v": meta["quota"]})
+    if meta.get("avg_speed"):
+        rows_kv.append({"k": "Avg", "v": meta["avg_speed"]})
+    if youtube_url:
+        rows_kv.append({"k": "YouTube", "v": youtube_url})
+    if proc_info and proc_info.get("pid"):
+        up = proc_info.get("uptime") or ""
+        rows_kv.append(
+            {
+                "k": "Процесс",
+                "v": f"{proc_info['role']} pid {proc_info['pid']}"
+                + (f" · {up}" if up else ""),
+            }
+        )
+    if out_path:
+        rows_kv.append({"k": "Путь", "v": out_path})
+    if detail_line and not any(r["v"] == detail_line for r in rows_kv):
+        rows_kv.insert(0, {"k": "Сводка", "v": detail_line})
+
+    return {
+        "active": True,
+        "phase": "oauth" if phase == "oauth" else "upload",
+        "stalled": stalled,
+        "title": title,
+        "percent": pct,
+        "bytes_txt": bytes_txt,
+        "speed": speed_txt,
+        "eta": eta,
+        "elapsed": elapsed,
+        "file": file_name,
+        "output_path": out_path,
+        "youtube_url": youtube_url,
+        "detail": detail_line or short or "",
+        "short": short,
+        "meta": meta,
+        "process": proc_info,
+        "log_lines": log_lines,
+        "rows": rows_kv,
+        "filemap": filemap,
+    }
+
+
 def _row_field_safe(row: object, key: str, default: object = None) -> object:
     if isinstance(row, dict):
         return row.get(key, default)

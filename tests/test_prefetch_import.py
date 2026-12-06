@@ -88,6 +88,34 @@ class BuildImportCmdTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertIn("--no-prefetch-import", proc.stdout)
+        self.assertIn("параллельно", proc.stdout)
+        self.assertIn("upload текущего", proc.stdout)
+
+    def test_next_pending_chunk_skips_done(self) -> None:
+        from publish_all_70mai import next_pending_chunk
+
+        chunks = [_chunk("Normal", 1, 10), _chunk("Normal", 2, 12), _chunk("Normal", 3, 14)]
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            with patch("publish_all_70mai.chunk_is_done", side_effect=lambda _s, c: c.index == 2):
+                with patch("publish_all_70mai.is_chunk_deferred", return_value=False):
+                    nxt = next_pending_chunk(
+                        chunks,
+                        after_index=1,
+                        state={},
+                        temp_dir=temp_dir,
+                        record_type="Normal",
+                    )
+            self.assertIsNotNone(nxt)
+            self.assertEqual(nxt.index, 3)
+
+    def test_prefetch_handle_runs_runner(self) -> None:
+        from publish_all_70mai import PrefetchImportHandle
+
+        chunk = _chunk("Normal", 2, 12)
+        handle = PrefetchImportHandle(chunk=chunk, record_type="Normal", during_chunk=1)
+        handle.start(lambda: 0)
+        self.assertEqual(handle.join(), 0)
 
     @patch("runtime_config.import_settings", return_value={})
     def test_import_resume_skips_when_merges_ready(self, _imp) -> None:

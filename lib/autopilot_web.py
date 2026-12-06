@@ -1064,8 +1064,15 @@ def build_status_payload(
         "rows": [],
         "log_lines": [],
     }
+    upload_panel: dict[str, Any] = {
+        "active": False,
+        "phase": "",
+        "title": "upload",
+        "rows": [],
+        "log_lines": [],
+    }
     try:
-        from autopilot_dashboard import build_compose_panel
+        from autopilot_dashboard import build_compose_panel, build_upload_panel
 
         compose_panel = build_compose_panel(
             temp_dir=temp_dir,
@@ -1074,6 +1081,13 @@ def build_status_payload(
             rows=rows,
             types=types,
             video_dir=video_dir,
+        )
+        upload_panel = build_upload_panel(
+            temp_dir=temp_dir,
+            live=live if isinstance(live, dict) else None,
+            processes=procs,
+            rows=rows,
+            types=types,
         )
     except Exception:
         pass
@@ -1149,6 +1163,7 @@ def build_status_payload(
         "live": live,
         "pipeline": pipeline,
         "compose_panel": compose_panel,
+        "upload_panel": upload_panel,
         "processing": processing,
         "summary": {
             "chunks_done": chunks_done,
@@ -1386,15 +1401,28 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     .compose-map-head { font-size: .78rem; color: #8b9bb4; margin-bottom: .35rem; }
     .compose-map .blockmap-legend { margin-bottom: .4rem; }
     .compose-current { font-size: .82rem; color: #f8c471; margin: .35rem 0 .55rem; font-weight: 650; }
+    .upload-panel { background: #1a2332; border-radius: 8px; padding: .75rem 1rem; margin-bottom: 1rem; border: 1px solid #1e6b45; }
+    .upload-panel.idle { opacity: .7; border-color: #3d5166; }
+    .upload-panel.stalled { border-color: #c0392b; }
+    .upload-panel h2 { margin: 0 0 .55rem; color: #58d68d; }
+    .upload-pct { font-size: 1.15rem; font-weight: 700; color: #58d68d; }
+    .upload-rate { font-size: .82rem; color: #82e0aa; }
+    .upload-bar { height: 8px; background: #243044; border-radius: 4px; overflow: hidden; margin-bottom: .65rem; }
+    .upload-bar > i { display: block; height: 100%; background: linear-gradient(90deg, #1e8449, #58d68d); width: 0%; }
+    .upload-log { margin-top: .65rem; font-size: .75rem; color: #a8d5a2; line-height: 1.45; }
     .bm-grid i.src-done { opacity: .45; }
     .bm-grid i.src-queued { opacity: .7; outline: 1px dashed #566573; outline-offset: 0; }
-    .bm-grid i.src-encoding, .bm-grid i.processing.src-encoding {
+    .bm-grid i.src-encoding, .bm-grid i.processing.src-encoding,
+    .bm-grid i.src-uploading, .bm-grid i.processing.src-uploading {
       box-shadow: 0 0 0 1px #0f1419, 0 0 0 2px #f8c471; position: relative; z-index: 1;
     }
     .blockmap-legend .st-src-done .bm-swatch { background: #7fd1ff; opacity: .45; }
     .blockmap-legend .st-src-queued .bm-swatch { background: #4a5768; outline: 1px dashed #8b9bb4; }
     .blockmap-legend .st-src-encoding .bm-swatch {
       background: #e59866; box-shadow: 0 0 0 1px #0f1419, 0 0 0 2px #f8c471;
+    }
+    .blockmap-legend .st-src-uploading .bm-swatch {
+      background: #58d68d; box-shadow: 0 0 0 1px #0f1419, 0 0 0 2px #f8c471;
     }
     .pipeline-flow { display: flex; align-items: stretch; gap: 0; overflow-x: auto; padding-bottom: .25rem; }
     .pl-node { flex: 1 1 0; min-width: 9.5rem; background: #243044; border-radius: 6px; padding: .55rem .65rem; border: 2px solid transparent; }
@@ -1545,6 +1573,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <section class="compose-panel idle" id="compose-panel" hidden>
     <h2 id="compose-panel-title">Compose</h2>
     <div id="compose-panel-body"></div>
+  </section>
+  <section class="upload-panel idle" id="upload-panel" hidden>
+    <h2 id="upload-panel-title">Upload · YouTube</h2>
+    <div id="upload-panel-body"></div>
   </section>
   <section class="pipeline-panel" id="pipeline-summary-panel">
     <h2>Вся карта</h2>
@@ -1836,6 +1868,100 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       html += composeFilemapHtml(p.filemap);
       body.innerHTML = html;
     }
+    function uploadFilemapHtml(fm) {
+      const map = fm || {};
+      const sources = map.sources || {};
+      const outputs = map.outputs || {};
+      const srcGroups = sources.groups || [];
+      const outGroups = outputs.groups || [];
+      const counts = map.counts || {};
+      const legendItems = bmStatusOrder.filter(k => counts[k]).map(k =>
+        `<span class="st-${esc(k)}"><i class="bm-swatch"></i>${esc(bmStatusLabels[k] || k)} ${counts[k]}</span>`
+      );
+      legendItems.push(
+        '<span class="st-src-uploading"><i class="bm-swatch"></i>сейчас upload</span>',
+        '<span class="st-src-done"><i class="bm-swatch"></i>готово</span>',
+      );
+      const srcN = sources.files || 0;
+      const current = sources.current || [];
+      const head = `Карта upload · файл ${esc(String(srcN))}` +
+        (map.size && map.size !== '—' ? ` · ${esc(map.size)}` : '');
+      let html = `<div class="compose-map"><div class="compose-map-head">${head}</div>`;
+      html += `<div class="blockmap-legend">${legendItems.join('')}</div>`;
+      if (current.length) {
+        html += `<div class="compose-current">сейчас upload: ${esc(current.join(' + '))}</div>`;
+      }
+      html += `<div id="upload-panel-map">`;
+      if (srcGroups.length) {
+        html += '<div class="compose-map-head">Исходник (2cam trip MP4)</div>';
+        html += composeMapGroupsHtml(srcGroups.map(g => ({ ...g, kind: 'source' })), '2cam MP4');
+      }
+      if (outGroups.length) {
+        html += '<div class="compose-map-head">Назначение (YouTube)</div>';
+        html += composeMapGroupsHtml(outGroups.map(g => ({
+          ...g,
+          kind: 'output',
+          camera: 'YouTube',
+        })), 'YouTube');
+      }
+      if (!srcGroups.length && !outGroups.length) {
+        html += '<div class="bm-empty">нет trip MP4 для upload</div>';
+      }
+      html += '</div></div>';
+      return html;
+    }
+    function renderUploadPanel(panel) {
+      const el = document.getElementById('upload-panel');
+      const body = document.getElementById('upload-panel-body');
+      const titleEl = document.getElementById('upload-panel-title');
+      if (!el || !body) return;
+      const p = panel || {};
+      const active = !!p.active;
+      el.hidden = false;
+      el.classList.toggle('idle', !active);
+      el.classList.toggle('stalled', !!p.stalled);
+      titleEl.textContent = active
+        ? ('Upload · YouTube' + (p.stalled ? ' · STALL' : '') + (p.title ? ' — ' + p.title : ''))
+        : 'Upload · YouTube';
+      let html = '';
+      if (!active) {
+        html = '<div class="compose-idle">ожидание upload — когда YouTube стартует, здесь % · MB/s · ETA · title / privacy / quota</div>';
+      } else {
+        const pct = (typeof p.percent === 'number') ? Math.max(0, Math.min(100, p.percent)) : null;
+        const rateBits = [];
+        if (p.speed) rateBits.push(p.speed);
+        if (p.elapsed) rateBits.push(p.elapsed);
+        if (p.eta) rateBits.push('ETA ' + p.eta);
+        html = '<div class="compose-head">';
+        if (pct != null) html += `<div class="upload-pct">${esc(String(Math.round(pct)))}%</div>`;
+        if (p.bytes_txt) html += `<div class="compose-title">${esc(p.bytes_txt)}</div>`;
+        else if (p.file) html += `<div class="compose-title">${esc(p.file)}</div>`;
+        if (rateBits.length) html += `<div class="upload-rate">${esc(rateBits.join(' · '))}</div>`;
+        html += '</div>';
+        if (pct != null) {
+          html += `<div class="upload-bar"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+        }
+        const rows = p.rows || [];
+        if (rows.length) {
+          html += '<div class="compose-grid">' + rows.map(r => {
+            let v = esc(r.v);
+            if (r.k === 'YouTube' && String(r.v).startsWith('http')) {
+              v = `<a href="${esc(r.v)}" target="_blank" rel="noopener">${esc(r.v)}</a>`;
+            }
+            return `<div><span class="k">${esc(r.k)}:</span> <span class="v">${v}</span></div>`;
+          }).join('') + '</div>';
+        } else if (p.detail) {
+          html += `<div class="compose-idle">${esc(p.detail)}</div>`;
+        }
+        const logs = p.log_lines || [];
+        if (logs.length) {
+          html += '<div class="upload-log"><strong>лог upload</strong><br>' +
+            logs.map(esc).join('<br>') + '</div>';
+        }
+      }
+      html += uploadFilemapHtml(p.filemap);
+      body.innerHTML = html;
+    }
     function renderBlockGroups(el, groups) {
       el.innerHTML = (groups || []).map(g => {
         const blocks = (g.blocks || []).map(b => {
@@ -1988,6 +2114,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         (phaseLabels[phase] || phase) + (run.message ? ' — ' + run.message : '');
       renderPipeline(data.pipeline);
       renderComposePanel(data.compose_panel);
+      renderUploadPanel(data.upload_panel);
       applyProcessingHighlights(data.processing);
       const flash = data.flash || {};
       const flashBadge = document.getElementById('flash-badge');

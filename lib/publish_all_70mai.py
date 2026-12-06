@@ -5,9 +5,10 @@ For each pending chunk (~120 min of trips, or one Event/Parking mega-file):
   1. if SSD merges already cover the window → skip import
   2. else copy only that window SD→SSD, then concat on SSD
   3. compose 2-cam ~2h MP4; delete 10-min merges (after-compose)
-  4. upload to YouTube; delete composed MP4
+  4. upload to YouTube ∥ prefetch import of the next chunk (copy/merge)
+  5. delete composed MP4; join prefetch; next chunk
 
-Run: ./scripts/publish_all_70mai.sh --wait
+Disable prefetch: ``--no-prefetch-import``. Run: ./scripts/publish_all_70mai.sh --wait
 """
 
 from __future__ import annotations
@@ -20,9 +21,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any, Callable
 
 from import_70mai import format_duration, format_log_line, log as _console_log
 from host_perf import HostSampler, append_trace
@@ -655,6 +659,82 @@ def run_import_with_retries(
     return ec
 
 
+@dataclass
+class PrefetchImportHandle:
+    """Background import of the next ~2h window while current chunk uploads."""
+
+    chunk: Any
+    record_type: str
+    during_chunk: int
+    _thread: threading.Thread | None = field(default=None, repr=False)
+    result: int = 0
+    error: str = ""
+
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, runner: Callable[[], int]) -> None:
+        def _run() -> None:
+            try:
+                self.result = int(runner())
+            except Exception as exc:  # noqa: BLE001 — surface to join()
+                self.result = 1
+                self.error = str(exc)
+                log(f"[prefetch] import chunk {self.chunk.index} failed: {exc}")
+
+        self._thread = threading.Thread(
+            target=_run,
+            name=f"prefetch-import-{self.record_type}-{self.chunk.index}",
+            daemon=True,
+        )
+        self._thread.start()
+        log(
+            f"[prefetch] import chunk {self.chunk.index} [{self.record_type}] "
+            f"∥ upload chunk {self.during_chunk}"
+        )
+
+    def join(self) -> int:
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        if self.error and self.result == 0:
+            self.result = 1
+        if self.result == 0:
+            log(
+                f"[prefetch] import chunk {self.chunk.index} "
+                f"[{self.record_type}] ready"
+            )
+        elif self.result not in (EXIT_USER_STOP, EXIT_SKIP_CHUNK):
+            log(
+                f"[prefetch] import chunk {self.chunk.index} "
+                f"exit {self.result} — sync import will retry if needed"
+            )
+        return self.result
+
+
+def next_pending_chunk(
+    chunks: list[Any],
+    *,
+    after_index: int,
+    state: dict,
+    temp_dir: Path,
+    record_type: str,
+) -> Any | None:
+    """Next not-uploaded / not-deferred chunk after *after_index* (same type list)."""
+    for chunk in chunks:
+        if int(getattr(chunk, "index", 0) or 0) <= int(after_index):
+            continue
+        if chunk_is_done(state, chunk):
+            continue
+        if is_chunk_deferred(
+            temp_dir, record_type=record_type, chunk_index=int(chunk.index)
+        ):
+            continue
+        return chunk
+    return None
+
+
 def load_merged_publish_state(
     source: Path,
     types: list[str],
@@ -1098,7 +1178,7 @@ def main() -> int:
     parser.add_argument(
         "--no-prefetch-import",
         action="store_true",
-        help="Legacy no-op (background prefetch import removed; sync import per chunk)",
+        help="Не стартовать import следующего ролика параллельно upload текущего",
     )
     parser.add_argument(
         "--control",
@@ -1370,8 +1450,55 @@ def main() -> int:
         failed = 0
 
         try:
-            # Per-~2h chunk conveyor: import window → compose → YouTube → prune → next.
+            # Per-~2h chunk: import → compose → (upload ∥ prefetch next import) → next.
             # Never import the whole SD card before the first upload.
+            prefetch: PrefetchImportHandle | None = None
+
+            def _build_publish_cmd(*extra: str) -> list[str]:
+                cmd = [
+                    python,
+                    "lib/publish_70mai.py",
+                    "--source",
+                    str(source),
+                    "--types",
+                    record_type,
+                    "--video-dir",
+                    str(args.video_dir),
+                    "--temp-dir",
+                    str(args.temp_dir),
+                    "--chunk-minutes",
+                    str(args.chunk_minutes),
+                    "--chunk",
+                    str(chunk.index),
+                    "--resume",
+                    "--resume-upload",
+                    "--continue-on-error",
+                    "--state-on-sd" if state_on_sd else "--no-state-on-sd",
+                    "--credentials",
+                    str(creds),
+                    "--token",
+                    str(token),
+                    "--auth-on-sd" if auth_on_sd else "--no-auth-on-sd",
+                    "--title",
+                    type_title,
+                    "--profile",
+                    args.profile,
+                    "--privacy",
+                    args.privacy,
+                    "--prune-merged",
+                    args.prune_merged,
+                    "--min-free-gb",
+                    str(args.min_free_gb),
+                    "--repair",
+                    args.repair,
+                ]
+                if args.upload_chunk_mb is not None:
+                    cmd.extend(["--upload-chunk-mb", str(args.upload_chunk_mb)])
+                if args.no_overlap:
+                    cmd.append("--no-overlap")
+                cmd.extend(extra)
+                return cmd
+
             for record_type in args.types:
                 type_store = StateStore(
                     source, args.temp_dir, record_type, state_on_sd=state_on_sd
@@ -1417,6 +1544,23 @@ def main() -> int:
                         )
                         continue
 
+                    # Finish prefetch that targeted this chunk (started during prior upload).
+                    if (
+                        prefetch is not None
+                        and prefetch.record_type == record_type
+                        and int(prefetch.chunk.index) == int(chunk.index)
+                    ):
+                        log(
+                            f"  Waiting prefetch import chunk {chunk.index} "
+                            f"(started ∥ upload {prefetch.during_chunk})…"
+                        )
+                        pec = prefetch.join()
+                        prefetch = None
+                        if pec == EXIT_USER_STOP:
+                            return EXIT_USER_STOP
+                        if pec == EXIT_SKIP_CHUNK:
+                            break
+
                     repair_now = False
                     while True:
                         if args.control:
@@ -1442,6 +1586,105 @@ def main() -> int:
                             f"  Window: {chunk.start:%Y-%m-%d %H:%M:%S} → "
                             f"{chunk.end:%Y-%m-%d %H:%M:%S}"
                         )
+
+                        # Interrupted upload recovery: composed part on disk →
+                        # skip re-import/compose, resume resumable PUT, and
+                        # prefetch the next window in parallel.
+                        from publish_paths import compose_part_path
+
+                        part_path = compose_part_path(
+                            args.temp_dir, record_type, int(chunk.index)
+                        )
+                        if (
+                            not repair_now
+                            and part_path.is_file()
+                            and part_path.stat().st_size > 1_000_000
+                        ):
+                            log(
+                                f"  Resume upload-only: {part_path.name} "
+                                f"({format_gb(part_path.stat().st_size)}) "
+                                "— skip import/compose"
+                            )
+                            if (
+                                not args.no_prefetch_import
+                                and not args.skip_import
+                                and not args.dry_run
+                            ):
+                                type_state = type_store.load(
+                                    resume=True, quiet=True
+                                )
+                                nxt = next_pending_chunk(
+                                    type_chunks,
+                                    after_index=int(chunk.index),
+                                    state=type_state,
+                                    temp_dir=args.temp_dir,
+                                    record_type=record_type,
+                                )
+                                if (
+                                    nxt is not None
+                                    and not chunk_merges_ready(
+                                        args.video_dir, nxt
+                                    )
+                                    and (prefetch is None or not prefetch.alive)
+                                ):
+                                    nxt_chunk = nxt
+
+                                    def _prefetch_resume(
+                                        c=nxt_chunk, rt=record_type
+                                    ) -> int:
+                                        return run_import_with_retries(
+                                            c,
+                                            python=python,
+                                            source=source,
+                                            record_type=rt,
+                                            video_dir=args.video_dir,
+                                            session_gap=args.session_gap,
+                                            state_on_sd=state_on_sd,
+                                            temp_dir=args.temp_dir,
+                                            log_path=args.log,
+                                            dry_run=False,
+                                            repair=args.repair,
+                                            force_import=False,
+                                            repair_store=None,
+                                            control=args.control,
+                                            min_free_gb=args.min_free_gb,
+                                        )
+
+                                    prefetch = PrefetchImportHandle(
+                                        chunk=nxt_chunk,
+                                        record_type=record_type,
+                                        during_chunk=int(chunk.index),
+                                    )
+                                    prefetch.start(_prefetch_resume)
+                            ec = run_step(
+                                _build_publish_cmd("--upload-only"),
+                                log_path=args.log,
+                                dry_run=args.dry_run,
+                                control=args.control,
+                                temp_dir=args.temp_dir,
+                                record_type=record_type,
+                                chunk_index=chunk.index,
+                            )
+                            if ec == EXIT_USER_STOP:
+                                return EXIT_USER_STOP
+                            if ec == EXIT_SKIP_CHUNK:
+                                break
+                            if ec != 0:
+                                failed = 1
+                                log(
+                                    f"Upload [{record_type}] chunk {chunk.index} "
+                                    f"finished with errors (exit {ec}) — see {args.log}"
+                                )
+                                type_state = type_store.load(
+                                    resume=True, quiet=True
+                                )
+                                if not chunk_is_done(type_state, chunk):
+                                    log(
+                                        f"  Retry upload chunk {chunk.index} "
+                                        "(composed file still pending YouTube)"
+                                    )
+                                    continue
+                            break
 
                         force_import = bool(repair_now)
                         repair_store = None
@@ -1559,51 +1802,10 @@ def main() -> int:
                             if live_free is not None:
                                 args.min_free_gb = float(live_free)
 
-                        publish_cmd = [
-                            python,
-                            "lib/publish_70mai.py",
-                            "--source",
-                            str(source),
-                            "--types",
-                            record_type,
-                            "--video-dir",
-                            str(args.video_dir),
-                            "--temp-dir",
-                            str(args.temp_dir),
-                            "--chunk-minutes",
-                            str(args.chunk_minutes),
-                            "--chunk",
-                            str(chunk.index),
-                            "--resume",
-                            "--resume-upload",
-                            "--continue-on-error",
-                            "--state-on-sd" if state_on_sd else "--no-state-on-sd",
-                            "--credentials",
-                            str(creds),
-                            "--token",
-                            str(token),
-                            "--auth-on-sd" if auth_on_sd else "--no-auth-on-sd",
-                            "--title",
-                            type_title,
-                            "--profile",
-                            args.profile,
-                            "--privacy",
-                            args.privacy,
-                            "--prune-merged",
-                            args.prune_merged,
-                            "--min-free-gb",
-                            str(args.min_free_gb),
-                            "--repair",
-                            args.repair,
-                        ]
-                        if args.upload_chunk_mb is not None:
-                            publish_cmd.extend(
-                                ["--upload-chunk-mb", str(args.upload_chunk_mb)]
-                            )
-                        if args.no_overlap:
-                            publish_cmd.append("--no-overlap")
+                        # 1) Compose (+ prune merges) before upload so disk is free
+                        # for the next import prefetch.
                         ec = run_step(
-                            publish_cmd,
+                            _build_publish_cmd("--compose-only"),
                             log_path=args.log,
                             dry_run=args.dry_run,
                             control=args.control,
@@ -1621,10 +1823,122 @@ def main() -> int:
                         if ec != 0:
                             failed = 1
                             log(
-                                f"Publish [{record_type}] chunk {chunk.index} "
+                                f"Compose [{record_type}] chunk {chunk.index} "
                                 f"finished with errors (exit {ec}) — see {args.log}"
                             )
+                            # Interrupted compose (e.g. hot-reload SIGTERM) — retry
+                            # same chunk instead of skipping to the next ролик.
+                            if ec < 0:
+                                continue
+                            break
+
+                        # 2) Prefetch next window's copy/merge while we upload.
+                        if (
+                            not args.no_prefetch_import
+                            and not args.skip_import
+                            and not args.dry_run
+                        ):
+                            type_state = type_store.load(resume=True, quiet=True)
+                            nxt = next_pending_chunk(
+                                type_chunks,
+                                after_index=int(chunk.index),
+                                state=type_state,
+                                temp_dir=args.temp_dir,
+                                record_type=record_type,
+                            )
+                            if (
+                                nxt is not None
+                                and not chunk_merges_ready(args.video_dir, nxt)
+                                and (prefetch is None or not prefetch.alive)
+                            ):
+                                nxt_chunk = nxt
+                                nxt_rt = record_type
+
+                                def _prefetch_runner(
+                                    c=nxt_chunk, rt=nxt_rt
+                                ) -> int:
+                                    return run_import_with_retries(
+                                        c,
+                                        python=python,
+                                        source=source,
+                                        record_type=rt,
+                                        video_dir=args.video_dir,
+                                        session_gap=args.session_gap,
+                                        state_on_sd=state_on_sd,
+                                        temp_dir=args.temp_dir,
+                                        log_path=args.log,
+                                        dry_run=False,
+                                        repair=args.repair,
+                                        force_import=False,
+                                        repair_store=None,
+                                        control=args.control,
+                                        min_free_gb=args.min_free_gb,
+                                    )
+
+                                prefetch = PrefetchImportHandle(
+                                    chunk=nxt_chunk,
+                                    record_type=nxt_rt,
+                                    during_chunk=int(chunk.index),
+                                )
+                                prefetch.start(_prefetch_runner)
+                            elif nxt is not None and chunk_merges_ready(
+                                args.video_dir, nxt
+                            ):
+                                log(
+                                    f"  Prefetch skip chunk {nxt.index}: "
+                                    "SSD merges already ready"
+                                )
+
+                        # 3) Upload current ролик (import N+1 runs in parallel).
+                        ec = run_step(
+                            _build_publish_cmd("--upload-only"),
+                            log_path=args.log,
+                            dry_run=args.dry_run,
+                            control=args.control,
+                            temp_dir=args.temp_dir,
+                            record_type=record_type,
+                            chunk_index=chunk.index,
+                        )
+                        if ec == EXIT_USER_STOP:
+                            return EXIT_USER_STOP
+                        if ec == EXIT_SKIP_CHUNK:
+                            break
+                        if ec == EXIT_REPAIR_RETRY:
+                            repair_now = True
+                            continue
+                        if ec != 0:
+                            failed = 1
+                            log(
+                                f"Upload [{record_type}] chunk {chunk.index} "
+                                f"finished with errors (exit {ec}) — see {args.log}"
+                            )
+                            # Keep the ролик until YouTube OK — do not advance.
+                            type_state = type_store.load(resume=True, quiet=True)
+                            if not chunk_is_done(type_state, chunk):
+                                log(
+                                    f"  Retry upload chunk {chunk.index} "
+                                    "(composed file still pending YouTube)"
+                                )
+                                continue
                         break
+
+                if prefetch is not None and prefetch.record_type == record_type:
+                    log(
+                        f"  Joining leftover prefetch import chunk "
+                        f"{prefetch.chunk.index}…"
+                    )
+                    pec = prefetch.join()
+                    prefetch = None
+                    if pec == EXIT_USER_STOP:
+                        return EXIT_USER_STOP
+
+            if prefetch is not None:
+                log(
+                    f"  Joining leftover prefetch import chunk "
+                    f"{prefetch.chunk.index}…"
+                )
+                prefetch.join()
+                prefetch = None
 
             log("")
             from publish_70mai import cleanup_after_successful_uploads, free_disk_gb

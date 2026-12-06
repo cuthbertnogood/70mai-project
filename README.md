@@ -187,7 +187,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 
 Команды запуска — в **Запуск** в начале README. Ниже — подсказки по экрану TTY-дашборда (`./scripts/autopilot_dashboard.sh`):
 
-- **prefetch** в дашборде — только если в логе/proc ещё виден старый фоновый import
+- **prefetch** — import следующего окна ∥ upload текущего (`[prefetch] …` в логе)
 - шапка YouTube M/N = ~2h **ролики** (не поездки); в таблице `рM/N` — тот же счётчик
 - compose tmp: `.publish_tmp/{Normal|Event|Parking}/chunk_NN/trip_NN.mp4`
 - блок «Локальные файлы» — один путь; над «Сбои» — **«Сейчас (лог)»** (свежий прогресс из `publish_all.log` / encode); под «Сбои» — всегда видимый блок **«Проблемы / узкие места»** (`problems.jsonl`; **фоновый** watcher Autopilot ~15 с пишет анализ, UI читает кэш если свежий; сортировка по времени события)
@@ -200,7 +200,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 
 ### Этапы в дашборде (конвейер)
 
-Один **ролик** (~2h, `рM/N`) проходит цепочку **по порядку**: import → compose → concat → upload → следующий ролик.
+Один **ролик** (~2h, `рM/N`): import → compose → concat → **upload ∥ import следующего** → следующий ролик (compose/upload текущего).
 
 | Этап | Что делает | Когда «► активно» |
 |------|------------|-------------------|
@@ -216,7 +216,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 
 **Шапка:** `YouTube 0/6 (0/18 поездок)` — 6 роликов на выгрузку, 18 строк-поездок в плане; `todo:6р` — роликов осталось. В таблице `р1/6` = ролик 1 из 6 (не «клип 1 из 18»).
 
-**prefetch (legacy в UI):** дашборд может показать строку prefetch, если в `publish_all.log` или `proc` ещё висит старый `[prefetch background]` от предыдущих запусков; новый автопилот prefetch **не** запускает.
+**prefetch:** после compose текущего ролика (merges уже prune) — copy/merge **следующего** окна ∥ YouTube upload; в логе `[prefetch] import chunk N ∥ upload chunk M`.
 
 По умолчанию типы: **Normal Event Parking**.
 
@@ -248,7 +248,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 | `--repair` | `auto` | Чинить короткий Parking/Event merge: `auto` / `diagnose` / `off` |
 | `--skip-import` | off | Только compose+upload (merge уже на диске) |
 | `--no-overlap` | off | Отключить overlap compose∥upload внутри `publish_70mai` |
-| `--no-prefetch-import` | off | Legacy no-op (фоновый prefetch import снят; import синхронный по чанку) |
+| `--no-prefetch-import` | off | Не стартовать import следующего ролика параллельно upload текущего |
 | `--dry-run` | off | План без работы |
 | `--no-dashboard` | off | Без таблицы в том же терминале (удобно с `autopilot_dashboard.sh`) |
 | `--no-hot-reload` | off | Один процесс без внешнего parent (правки publish/import → нужен ручной рестарт) |
@@ -288,7 +288,7 @@ cd /Users/cuthbert/work/cursor/70mai_project
 | **Upload OK, state не успел** | После `video_id` от YouTube state пишется на SD+host **до** удаления composed mp4 (`on_video_id` checkpoint). Comment 403 не откатывает upload. |
 | **Проверка длины на YouTube** | После upload: `videos.list(contentDetails)` vs ffprobe локального mp4 (≥98%). Сразу после заливки YouTube часто отдаёт `P0D` (ещё processing) — ждём до ~15 мин с повтором. Короткий ролик → fail; `video_id` сохраняется в state до verify, чтобы не перезаливать. |
 | **Dashboard: compose как upload** | 2-cam encode в `filter_complex` содержит `concat=n=…`. Дашборд отличает это от merge `-f concat` и показывает **compose** + правильный `trip_NN`, а не ложный upload/trip 1. |
-| **Prefetch / BackgroundStep** | Фоновый prefetch import **снят**; `--no-prefetch-import` — no-op для совместимости со старыми watchdog-командами. |
+| **Prefetch import ∥ upload** | После compose (+ prune merges) стартует **import следующего** ~2h окна параллельно upload текущего. Отключить: `--no-prefetch-import`. Правки `publish_all_70mai.py` **не** hot-reload’ят воркер (чтобы не рвать YouTube PUT). |
 
 ### Чеклист (операции)
 

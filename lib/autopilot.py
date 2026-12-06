@@ -38,7 +38,8 @@ _PUBLISH_ALL_CMD_RE = re.compile(r"(^|/)publish_all_70mai\.py(\s|$)")
 # a running import just to tweak the UI.
 _WORKER_RESTART_MODULES: tuple[str, ...] = (
     "autopilot.py",
-    "publish_all_70mai.py",
+    # publish_all_70mai.py: manual restart only — auto-reload mid-upload
+    # kills resumable YouTube PUT (exit -15) and skips to the next chunk.
     "publish_70mai.py",
     "import_70mai.py",
     "compose_2cam_70mai.py",
